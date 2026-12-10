@@ -11,9 +11,11 @@ replaces DINOv3 ViT-B/16, and everything downstream of the tokens is unchanged â
 One DA3 forward per step serves two consumers:
 
 * every view's intermediate tokens -> SVA -> FPN (matching features), and
-* the DPT head on the **reference** view only -> monocular depth for LAPE, online,
+* the DPT head on the **reference** view -> monocular depth for LAPE, online,
   at the same images the network sees (augmentation, crop and scale included), so
-  there is no offline cache to build, align or keep in sync any more.
+  there is no offline cache to build, align or keep in sync any more. With
+  ``mono_views`` > 1 (cfg.mvmono) the head also runs on source views 1..mono_views-1
+  (``src_depth`` / ``src_valid``), each in its own DA3 scale.
 
 DA3 is frozen and always in eval mode; its weights are reloaded from the pretrained
 directory, never written into checkpoints (train_moa.FROZEN_PREFIXES).
@@ -56,17 +58,20 @@ class DA3Output:
     depth: torch.Tensor | None   # [B, 1, H, W] float32 reference-view relative depth (DA3 units)
     valid: torch.Tensor | None   # [B, 1, H, W] bool: finite, > 0 and not sky (None: head skipped)
     process_hw: tuple       # (h, w) DA3 input size
+    src_depth: torch.Tensor | None = None   # [B, S, H, W] source views 1..S (mono_views > 1)
+    src_valid: torch.Tensor | None = None   # [B, S, H, W] bool
 
 
 class DA3Backbone(nn.Module):
     """Frozen DA3 (backbone + DPT head). ``net`` may be injected (tests).
 
     ``with_head=False`` skips the DPT head (no monocular depth is consumed: pure-MVS ablation).
+    ``mono_views``: the head runs on views 0..mono_views-1 (reference first).
     """
 
     def __init__(self, weights_dir=None, process_res: int = 518, sky_threshold: float = 0.3,
                  layers: tuple[int, ...] = (0, 1, 2, 3), net: nn.Module | None = None,
-                 with_head: bool = True) -> None:
+                 with_head: bool = True, mono_views: int = 1) -> None:
         super().__init__()
         if net is None:
             if weights_dir is None or not Path(weights_dir).exists():
@@ -82,6 +87,7 @@ class DA3Backbone(nn.Module):
         self.sky_threshold = float(sky_threshold)
         self.layers = tuple(int(i) for i in layers)
         self.with_head = bool(with_head)
+        self.mono_views = max(int(mono_views), 1)
         self.patch = int(getattr(self.net.head, "patch_size", 14))
         self.embed_dim = int(self.net.backbone.pretrained.embed_dim)
         n_out = len(self.net.backbone.out_layers)
@@ -118,11 +124,12 @@ class DA3Backbone(nn.Module):
         tokens = [feats[i][0].float() for i in self.layers]           # [B, V, N, C]
         if not self.with_head:
             return DA3Output(tokens=tokens, grid=(gh, gw), depth=None, valid=None, process_hw=(h, w))
-        # head on the reference view only, fp32 (as DA3 itself runs its heads)
+        # head on the reference (+ the first mono_views-1 source) views, fp32 (as DA3 itself runs its heads)
+        S = min(self.mono_views, V)
         with torch.autocast(device_type=images.device.type, enabled=False):
-            out = self.net.head([(f[:, :1].float(),) for f, _ in feats], h, w, patch_start_idx=0)
-            depth = out["depth"].reshape(B, 1, h, w).float()
-            sky = out["sky"].reshape(B, 1, h, w).float() if "sky" in out else None
+            out = self.net.head([(f[:, :S].float(),) for f, _ in feats], h, w, patch_start_idx=0)
+            depth = out["depth"].reshape(B, S, h, w).float()
+            sky = out["sky"].reshape(B, S, h, w).float() if "sky" in out else None
         if (h, w) != (H, W):
             depth = F.interpolate(depth, size=(H, W), mode="bilinear", align_corners=False)
             if sky is not None:
@@ -131,7 +138,10 @@ class DA3Backbone(nn.Module):
         if sky is not None:
             valid &= sky < self.sky_threshold
         depth = torch.where(valid, depth, torch.ones_like(depth))
-        return DA3Output(tokens=tokens, grid=(gh, gw), depth=depth, valid=valid, process_hw=(h, w))
+        src_d = depth[:, 1:] if S > 1 else None
+        src_v = valid[:, 1:] if S > 1 else None
+        return DA3Output(tokens=tokens, grid=(gh, gw), depth=depth[:, :1], valid=valid[:, :1],
+                         process_hw=(h, w), src_depth=src_d, src_valid=src_v)
 
 
 class DA3SVA(nn.Module):
@@ -142,12 +152,13 @@ class DA3SVA(nn.Module):
     """
 
     def __init__(self, feat_cfg, fusion_cfg, weights_dir, fpn_channels: int, sva_cfg,
-                 net: nn.Module | None = None, with_head: bool = True) -> None:
+                 net: nn.Module | None = None, with_head: bool = True, mono_views: int = 1) -> None:
         super().__init__()
         from models.spre import SVAFusion
 
         self.da3 = DA3Backbone(weights_dir, feat_cfg.process_res, feat_cfg.sky_threshold,
-                               tuple(feat_cfg.sva_layers), net=net, with_head=with_head)
+                               tuple(feat_cfg.sva_layers), net=net, with_head=with_head,
+                               mono_views=mono_views)
         self.fusion = SVAFusion(self.da3.embed_dim, fusion_cfg, n_layers=len(self.da3.layers))
         self.out_dim = self.fusion.out_dim
         self.full_sva = bool(sva_cfg is not None and sva_cfg.full)

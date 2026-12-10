@@ -1,0 +1,233 @@
+#!/bin/bash -l
+#SBATCH --job-name=mvm
+#SBATCH --partition=gpu-a100
+#SBATCH --nodes=1
+#SBATCH --ntasks=1
+#SBATCH --gres=gpu:1
+#SBATCH --cpus-per-task=16
+#SBATCH --mem=64G
+#SBATCH --qos=long
+#SBATCH --time=3-00:00:00
+#SBATCH --signal=B:USR1@900
+#SBATCH --output=logs/%x_%j.out
+#SBATCH --error=logs/%x_%j.err
+
+# =============================================================================
+# 多视角单目先验 (mvmono) —— DTU 从头训练 (umhpc 单卡 A100-80GB, sbatch 提交), 一个作业训练一个分支。
+#
+#   cd <本 checkout 的根目录> && git checkout dev && git pull && mkdir -p logs
+#   bash scripts/submit_mvmono_all.sh                                     # 三个分支各投一个单卡作业 (推荐)
+#   BRANCH=lape sbatch --job-name=mvm_lape scripts/train_mvmono_umhpc.sh  # 只训练 LAPE 分支
+#   BRANCH=gru  sbatch --job-name=mvm_gru  scripts/train_mvmono_umhpc.sh  # 只训练 ConvGRU 分支
+#   BRANCH=lape_s2 sbatch --job-name=mvm_lape_s2 scripts/train_mvmono_umhpc.sh  # 只训练 stage-2 两遍的 LAPE 分支
+#   EPOCHS=1 RUN_NAME=MVM_GRU_E1 BRANCH=gru sbatch --job-name=mvm_gru scripts/train_mvmono_umhpc.sh   # 先看速度/显存
+#
+# 网络 (base/config_moa.MVMonoConfig, models/moa/mv_mono.py, 三个分支共用到 stage 1 为止):
+#   1 DA3 头在 ref + pair.txt 前 2 个源视角上推理单目深度 (DTU 训练不打乱源视角: 视角 1, 2 就是 top-2);
+#     stage 1 第一遍 (纯匹配) -> 置信度头 + RAC 选锚点, ref 单目用一个全局仿射对齐 (RAC 主模型,
+#     不分区域, 避免边缘断裂);
+#     每个源视角: 锚点投影到源视角预对齐 -> z-buffer warp 到 ref 的 stage-1 网格 -> 可视过滤
+#     (足够多的前表面点 + 遮挡检测: 用第一遍 MVS 深度和 ref 对齐单目两个代理, 两者都判遮挡才剔除)
+#     -> 在 ref 网格上与锚点对齐 (每个视角一个全局仿射);
+#   2 3 个对齐单目各自的高斯 bin 质量 (sigma = 1 个 stage-1 bin) + 2 个 "源 - ref" 深度差 (bin, 截断 ±8)
+#     + 每个视角的有效通道, 与 stage-1 cost volume 拼接 -> 新的 3D UNet -> 新的概率体与 stage-1 深度;
+#   3 三个分支的 stage 2-4 都逐级传递单目 (mvmono.carry_mono, 照 M2Depth 复用上一级的 D^mono_K):
+#     每次过渡从上一级调整后的最终单目开始, 不再把原始 DA3 重采样后重新 RAC 对齐; 上采样到下一级
+#     网格时加上 DA3 的亚网格细节 (乘以已累计的局部尺度)。
+#     BRANCH=lape: stage 2-4 走 LAPE (专家 + LAPE-GRU 专家 + 法向证据 + 先验 adapter + gamma 融合)
+#                  + 1/2 分辨率精修; 第 1 级从 stage-1 全局对齐的单目开始, 之后每级从上一级专家
+#                  (单目部分) 混合均值开始, 锚点统计用恒等模型 (不重拟合);
+#     BRANCH=gru:  完全不用 LAPE; 每次过渡 (->stage 2/3/4) 一个 ConvGRU (4/3/2 步), 输入照 M2Depth 的
+#                  MVS-GA: G^mvs = [父级 cost volume, 概率体 PV, |PV 沿深度二阶差分|] (编码一次)
+#                  + (MVS 深度, CasMVSNet 置信度) + 当前单目深度 (编码 + 原值旁路), 深度都用父级窗口的
+#                  bin 坐标; 迭代更新单目的中心化仿射 (alpha, b~), 起点 = 上一级 GRU 的最终单目
+#                  (第一次过渡 = stage-1 全局对齐的单目);
+#                  抬升到子分辨率 DA3 后作为下一级窗口中心; stage 2-4 是纯 MVS 解码 + 同样的精修。
+#     BRANCH=lape_s2: 和 lape 相同, 但 stage 2 也走两遍 (两个 3D UNet, 参数不共享):
+#                  LAPE 第 1 级给出 stage-2 窗口和传递的单目 -> stage-2 第一遍 (纯匹配 UNet) ->
+#                  在 stage-2 分辨率上用这个深度做 RAC, 原始 DA3 重新全局仿射得到 mono1, 源视角同样
+#                  warp/对齐 -> [gain * mono1 的高斯, 传递单目的高斯, 源 - mono1 深度差, 有效通道]
+#                  与 stage-2 cost volume 拼接 -> 第二个 UNet -> stage 2 (这一级不做 LAPE 融合);
+#                  gain 可学习, 初值 0.2 (mvmono.s2_global_gain), tensorboard 记作 mv2_global_gain;
+#                  LAPE 第 2 级用第二遍的 PV 和 stage-2 cost volume; stage 3-4 与 lape 相同。
+#   三个分支的 RUN_NAME / tensorboard / checkpoint / slurm 日志 / stop-file 全部分开, 可以同时跑。
+#   必须从 step 0 训练 (多了 stage-1 / stage-2 3D UNet 和新模块, 旧 checkpoint 不能续训)。
+#
+# 单卡: 普通 python 进程 (不经 torchrun, 超时退出码 124 才能原样传回); batch 2, lr 3e-4 (与 LAPE-GRU 同口径)。
+#   每 epoch 13,548 步, 10 epoch 135,480 步, 远超 3 天时限, 靠自动续投接力。速度/显存以日志 eta / mem 为准。
+#
+# 超时自动续投: slurm 在超时前 15 分钟发 USR1, 跑完当前 step 后保存 latest.pth 并退出;
+#   脚本识别 stop-file 后以 FRESH=0 重投本脚本 (BRANCH / RUN_NAME / 作业名保持不变)。
+#   手动续训: FRESH=0 BRANCH=gru RUN_NAME=MVM_GRU_DTU_E10 sbatch --job-name=mvm_gru scripts/train_mvmono_umhpc.sh
+#
+# 输出: log/experiments/$RUN_NAME/{model/{latest,best}.pth, tensorboard, config.json}
+#       logs/<作业名>_<jobid>.out / .err
+# 训完: RUN_NAME=MVM_GRU_DTU_E10 CKPT=log/experiments/MVM_GRU_DTU_E10/model/latest.pth \
+#       sbatch scripts/test_lape_dtu_umhpc.sh      (test_moa.py 按 checkpoint 快照重建分支)
+# =============================================================================
+
+set -euo pipefail
+
+PROJECT_DIR=${PROJECT_DIR:-${SLURM_SUBMIT_DIR:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)}}
+if [[ ! -f "$PROJECT_DIR/train_moa.py" ]]; then
+    echo "PROJECT_DIR=$PROJECT_DIR 不像是本仓库的根目录 (没有 train_moa.py); 请在仓库根目录 sbatch" >&2
+    exit 2
+fi
+cd "$PROJECT_DIR"
+
+BRANCH=${BRANCH:-}
+if [[ "$BRANCH" != "lape" && "$BRANCH" != "gru" && "$BRANCH" != "lape_s2" ]]; then
+    echo "BRANCH 必须是 lape / gru / lape_s2 (现在是 '${BRANCH}'), 例如: BRANCH=gru sbatch --job-name=mvm_gru $0" >&2
+    exit 2
+fi
+BRANCH_UC=$(echo "$BRANCH" | tr '[:lower:]' '[:upper:]')
+RUN_NAME=${RUN_NAME:-MVM_${BRANCH_UC}_DTU_E10}
+JOB_NAME=${SLURM_JOB_NAME:-mvm_$BRANCH}
+EPOCHS=${EPOCHS:-10}
+STEPS=${STEPS:-0}                        # >0 则按步数跑 (覆盖 EPOCHS); 0 = 按 EPOCHS
+WARP_CHANNELS=${WARP_CHANNELS:-128,128,128,128}
+NPROC=1                                 # 单卡
+PER_GPU_BATCH=${PER_GPU_BATCH:-2}
+GLOBAL_BATCH=$((NPROC * PER_GPU_BATCH))
+VAL_BATCH_SIZE=${VAL_BATCH_SIZE:-4}
+NUM_VIEWS=${NUM_VIEWS:-5}                # ref + 4 源视角做匹配, 其中前 MV_NUM_SRC 个源视角另做单目
+MV_NUM_SRC=${MV_NUM_SRC:-2}
+MV_GRU_ITERS=${MV_GRU_ITERS:-4,3,2}      # 只对 BRANCH=gru 生效: 过渡 ->stage 2/3/4 的迭代步数
+REFINE=${REFINE:-on}                     # 末级 1/2 分辨率精修 (三个分支相同)
+NUM_WORKERS=${NUM_WORKERS:-8}
+WARMUP_STEPS=${WARMUP_STEPS:-1000}
+VAL_INTERVAL=${VAL_INTERVAL:-2000}       # 另外每个 epoch 末都验证一次
+CKPT_INTERVAL=${CKPT_INTERVAL:-1000}
+LOG_INTERVAL=${LOG_INTERVAL:-20}
+SEED=${SEED:-20260526}
+DETERMINISTIC=${DETERMINISTIC:-1}
+DA3_RES=${DA3_RES:-518}
+FRESH=${FRESH:-1}                        # 1 = 新 run (归档同名旧目录, --resume off); 0 = 续训
+CHAIN=${CHAIN:-0}
+MAX_CHAIN=${MAX_CHAIN:-6}
+# lr: 3e-4 @ 全局 batch 2, 按 sqrt 缩放 (与 train_lape_gru_umhpc.sh 同一规则)
+LR_REF=${LR_REF:-3e-4}
+LR_REF_BATCH=${LR_REF_BATCH:-2}
+LR=${LR:-$(awk -v l="$LR_REF" -v g="$GLOBAL_BATCH" -v r="$LR_REF_BATCH" 'BEGIN{printf "%.4g", l*sqrt(g/r)}')}
+
+set +u
+source ~/.bashrc
+conda activate uprmvs
+set -u
+
+export UPRMVS_MACHINE=umhpc
+export UPRMVS_PROFILE=umhpc
+export PYTHONPATH="$PROJECT_DIR:$PROJECT_DIR/models:$PROJECT_DIR/models/Depth-Anything-3/src"
+export PYTHONNOUSERSITE=1
+export PYTHONUNBUFFERED=1
+export OMP_NUM_THREADS=${OMP_NUM_THREADS:-8}
+export PYTORCH_CUDA_ALLOC_CONF=${PYTORCH_CUDA_ALLOC_CONF:-expandable_segments:True}
+mkdir -p logs
+
+RUN_DIR="log/experiments/$RUN_NAME"
+if [[ "$FRESH" == "1" ]]; then
+    if [[ -e "$RUN_DIR" ]]; then
+        RECENT=$(find "$RUN_DIR" -type f -mmin -60 -print -quit 2>/dev/null || true)
+        if [[ -n "$RECENT" && "${FORCE_ARCHIVE:-0}" != "1" ]]; then
+            echo "拒绝归档: $RUN_DIR 最近 60 分钟内仍有写入 ($RECENT); 换 RUN_NAME 或确认结束后 FORCE_ARCHIVE=1" >&2
+            exit 2
+        fi
+        ARCHIVE="log/experiments/_archive/${RUN_NAME}_$(date -u +%Y%m%d_%H%M%S)"
+        mkdir -p "$(dirname "$ARCHIVE")"
+        mv "$RUN_DIR" "$ARCHIVE"
+        echo "=== 上一轮已归档 (未删除): $RUN_DIR -> $ARCHIVE ==="
+    fi
+    RESUME=off
+else
+    RESUME=auto
+fi
+
+GIT_SHA=$(git rev-parse HEAD 2>/dev/null || echo unknown)
+echo "=================================================================="
+echo " mvmono DTU  branch=$BRANCH  run=$RUN_NAME  job=${SLURM_JOB_ID:-manual} ($JOB_NAME)  host=$(hostname)"
+echo " git=${GIT_SHA:0:12}  dirty=$([[ -n $(git status --porcelain 2>/dev/null) ]] && echo yes || echo no)  chain=$CHAIN/$MAX_CHAIN  fresh=$FRESH  resume=$RESUME"
+echo " epochs=$EPOCHS steps=$STEPS per_gpu_batch=$PER_GPU_BATCH global_batch=$GLOBAL_BATCH gpus=$NPROC views=$NUM_VIEWS"
+echo " mono src views=$MV_NUM_SRC  gru_iters=$MV_GRU_ITERS (gru only)  refine=$REFINE  warp=$WARP_CHANNELS da3_res=$DA3_RES"
+echo " lr=$LR warmup=$WARMUP_STEPS seed=$SEED"
+echo "=================================================================="
+nvidia-smi -L || true
+python - "$PER_GPU_BATCH" "$NPROC" <<'PY' || exit 1
+import sys, torch
+from base.config import ProjectPaths
+if not torch.cuda.is_available() or torch.cuda.device_count() < int(sys.argv[2]):
+    sys.exit("没有可见 GPU —— 这个作业需要 --gres=gpu:1")
+for i in range(int(sys.argv[2])):
+    prop = torch.cuda.get_device_properties(i)
+    gib = prop.total_memory / 2**30
+    print(f"=== GPU {i}: {prop.name}  {gib:.0f} GiB ===")
+    if "A100" not in prop.name or gib < 70:
+        sys.exit(f"GPU {i} 是 {prop.name} / {gib:.0f} GiB; 本脚本要求 A100 80GB")
+w = ProjectPaths().da3_weights_file
+if not (w / "model.safetensors").is_file():
+    sys.exit(f"DA3 权重不在 {w} (需要 config.json + model.safetensors)")
+import depth_anything_3.api  # noqa: F401  (fail here, not after the dataset is built)
+import scipy.ndimage  # noqa: F401  (RAC region labelling)
+print(f"=== DA3 weights {w} ===")
+PY
+
+args=(
+    --profile umhpc
+    --name "$RUN_NAME"
+    --moa on --lape on --feat-backbone da3 --da3-process-res "$DA3_RES"
+    --mv-mono "$BRANCH" --mv-num-src "$MV_NUM_SRC" --mv-gru-iters "$MV_GRU_ITERS" --refine "$REFINE"
+    --warp-channels "$WARP_CHANNELS"
+    --batch-size "$PER_GPU_BATCH"
+    --val-batch-size "$VAL_BATCH_SIZE"
+    --num-views "$NUM_VIEWS"
+    --num-workers "$NUM_WORKERS"
+    --lr "$LR"
+    --warmup-steps "$WARMUP_STEPS"
+    --amp on --amp-dtype bf16
+    --multi-scale on
+    --seed "$SEED"
+    --log-interval "$LOG_INTERVAL"
+    --val-interval "$VAL_INTERVAL"
+    --ckpt-interval "$CKPT_INTERVAL"
+    --resume "$RESUME"
+)
+if [[ "$STEPS" -gt 0 ]]; then
+    args+=(--max-steps "$STEPS")
+else
+    args+=(--epochs "$EPOCHS")
+fi
+[[ "$DETERMINISTIC" == "1" ]] && args+=(--deterministic)
+
+# 每个分支 / 作业自己的 stop-file: 两个分支同时跑时互不触发
+STOP_FILE=$(mktemp "$PROJECT_DIR/logs/mvm_${BRANCH}_stop_${SLURM_JOB_ID:-manual}.XXXXXX")
+rm -f "$STOP_FILE"
+trap 'echo "=== 收到超时信号, 请求存档 ==="; touch "$STOP_FILE"' USR1 TERM
+python train_moa.py --device cuda:0 "${args[@]}" --stop-file "$STOP_FILE" &
+PID=$!
+set +e
+wait "$PID"
+RC=$?
+while [[ $RC -gt 128 ]] && kill -0 "$PID" 2>/dev/null; do
+    wait "$PID"
+    RC=$?
+done
+set -e
+if [[ $RC -eq 0 && -f "$STOP_FILE" ]]; then
+    RC=124
+fi
+rm -f "$STOP_FILE"
+trap - USR1 TERM
+
+if [[ $RC -eq 124 ]]; then
+    if [[ $CHAIN -ge $MAX_CHAIN ]]; then
+        echo "=== 已续投 $CHAIN 次 (MAX_CHAIN=$MAX_CHAIN), 不再自动续投; 手动: FRESH=0 BRANCH=$BRANCH RUN_NAME=$RUN_NAME sbatch --job-name=$JOB_NAME $0 ===" >&2
+        exit 1
+    fi
+    NEXT=$((CHAIN + 1))
+    echo "=== 超时存档完成, 续投第 $NEXT 次 ==="
+    sbatch --job-name="$JOB_NAME" \
+        --export=ALL,FRESH=0,CHAIN=$NEXT,BRANCH=$BRANCH,RUN_NAME=$RUN_NAME,PER_GPU_BATCH=$PER_GPU_BATCH,LR=$LR,EPOCHS=$EPOCHS,STEPS=$STEPS,WARP_CHANNELS=$WARP_CHANNELS,DA3_RES=$DA3_RES,NUM_VIEWS=$NUM_VIEWS,MV_NUM_SRC=$MV_NUM_SRC,MV_GRU_ITERS=$MV_GRU_ITERS,REFINE=$REFINE,SEED=$SEED \
+        "$PROJECT_DIR/scripts/train_mvmono_umhpc.sh"
+    exit 0
+fi
+echo "=== train_moa.py 退出码 $RC ==="
+exit $RC

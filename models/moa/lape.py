@@ -17,6 +17,11 @@ Built on the MoA transition (models/moa/moa.py), with the changes of the LAPE pl
   window sums and looking up the parent matching evidence at the current mono depth
   each step. Its result is the 5th monocular expert E_gru (mixture: 6 experts).
 
+* cfg.mvmono.carry_mono (``carry``): a transition does not re-sample and re-align the raw
+  DA3 (no RAC refit); it starts from the previous transition's final mono (the mono-only
+  mixture mean of its lifted experts, see ``lift``), whose statistics come from
+  ``rac.carried_rac`` with an identity model, as M2Depth reuses the upsampled D^mono_K.
+
 ``level`` 0 = stage-1 prior (same resolution, no centre); 1..3 = the transitions
 that produce the centres of stages 2..4. Every MVS-derived input is detached, as in
 MoA: the MoA losses and the sigma NLL train only these parameters.
@@ -49,7 +54,7 @@ from models.moa.mixture import (
     scale_mono_weights, shape_conflict, soft_or,
 )
 from models.moa.prior_evidence import normalized_weights
-from models.moa.rac import RACAligner
+from models.moa.rac import RACAligner, carried_rac
 
 NUM_LEVELS = 4
 NUM_MONO = 4          # calibrated experts E_RAC, E3, E7, E11 (+ E_gru when lape.gru)
@@ -105,6 +110,9 @@ class LAPEOutput:
     gru_x0: torch.Tensor | None = None        # x + b~ of the initial (expert-mix) state
     gru_child_u: torch.Tensor | None = None   # the field applied to the child-res DA3
     gru_child_valid: torch.Tensor | None = None
+    # carried mono (cfg.mvmono.carry_mono): rac / align (the raw DA3's stage-1 alignment, for the
+    # sub-grid detail) and scale (local scale already applied, [B,1,h,w]); None = per-stage RAC
+    carry: dict | None = None
 
 
 class _LevelAdapter(nn.Module):
@@ -119,8 +127,11 @@ class _LevelAdapter(nn.Module):
 
 class LAPECascade(nn.Module):
     def __init__(self, cfg, lcfg, cascade_cfg, fpn_channels: int, num_groups: int,
-                 num_depths_stage1: int) -> None:
+                 num_depths_stage1: int, skip_level0: bool = False) -> None:
+        """``skip_level0``: no level-0 modules (cfg.mvmono: the stage-1 prior is the multi-view
+        mono volume, LAPE only runs the transitions, levels 1..3)."""
         super().__init__()
+        on = [not (skip_level0 and i == 0) for i in range(NUM_LEVELS)]
         self.cfg, self.lcfg = cfg, lcfg
         self.halfwidth = tuple(float(h) for h in cascade_cfg.window_halfwidth_bins)
         self.du_global = 1.0 / float(num_depths_stage1 - 1)
@@ -135,7 +146,7 @@ class LAPECascade(nn.Module):
             a_range=tuple(cfg.a_range), b_max=cfg.b_max)
         self.rac = RACAligner(tau=cfg.global_ransac_tau, min_eff=cfg.global_min_eff,
                               max_models=lcfg.rac_max_models, a_ratio=tuple(lcfg.rac_a_ratio),
-                              min_frac=lcfg.rac_min_frac)
+                              min_frac=lcfg.rac_min_frac, edge_dilate=lcfg.rac_edge_dilate)
         self.use_gru = bool(lcfg.gru)
         J = NUM_MONO + int(self.use_gru)
         self.num_mono = J
@@ -144,16 +155,17 @@ class LAPECascade(nn.Module):
         # + RAC supported + RAC split
         mix_in = cfg.emb_dim + cfg.evidence_dim + J + 4 + 9 + 3 * J + 2 + J + 2
         self.adapters = nn.ModuleList(
-            _LevelAdapter(cfg, fpn_channels, num_groups, mix_in, 1 + J) for _ in range(NUM_LEVELS))
+            _LevelAdapter(cfg, fpn_channels, num_groups, mix_in, 1 + J) if on[i] else nn.Identity()
+            for i in range(NUM_LEVELS))
         self.calibrators = nn.ModuleList(
-            nn.ModuleList(SigmaCalibrator() for _ in range(NUM_MONO)) for _ in range(NUM_LEVELS))
+            nn.ModuleList(SigmaCalibrator() for _ in range(NUM_MONO) if on[i]) for i in range(NUM_LEVELS))
         self.grus = None
         if self.use_gru:
             ctx_in = cfg.emb_dim + cfg.evidence_dim + cfg.feat_dim
             self.grus = nn.ModuleList(
                 AffineGRU(num_groups, ctx_in, hidden=lcfg.gru_hidden, radius=lcfg.gru_radius,
                           alpha_step=lcfg.gru_alpha_step, b_step_bins=lcfg.gru_b_step_bins)
-                if int(lcfg.gru_iters[i]) > 0 else nn.Identity() for i in range(NUM_LEVELS))
+                if int(lcfg.gru_iters[i]) > 0 and on[i] else nn.Identity() for i in range(NUM_LEVELS))
 
     def _maybe_ckpt(self, fn, *args):
         if self.training and torch.is_grad_enabled():
@@ -161,20 +173,25 @@ class LAPECascade(nn.Module):
         return fn(*args)
 
     def forward(self, level: int, *, mono_depth, mono_valid, mono_edge, gray, z_prev, prob, u_hyp, cv,
-                n_valid, src_std, num_src: int, ref_feat, vmin, vmax, logits_raw=None) -> LAPEOutput:
+                n_valid, src_std, num_src: int, ref_feat, vmin, vmax, logits_raw=None,
+                carry: dict | None = None) -> LAPEOutput:
         """``logits_raw``: the parent stage's pre-fusion logits, the GRU's matching lookup
-        (``prob`` is used when absent)."""
+        (``prob`` is used when absent). ``carry``: the mono to start from on this grid
+        (u / valid / scale + rac / align of the raw DA3), instead of RAC on the raw DA3."""
         dev = z_prev.device
         lr = logits_raw.detach().float() if logits_raw is not None else None
+        if carry is not None:
+            carry = dict(carry, u=carry["u"].detach().float(), valid=carry["valid"].detach().bool(),
+                         scale=carry["scale"].detach().float())
         with torch.autocast(device_type=dev.type, enabled=False):
             return self._forward(
                 int(level), mono_depth.detach().float(), mono_valid.detach().float(), mono_edge.detach().float(),
                 gray.detach().float(), z_prev.detach().float(), prob.detach().float(), u_hyp.detach().float(),
                 cv.detach().float(), n_valid.detach().float(), src_std.detach().float(), int(num_src),
-                ref_feat.detach().float(), vmin.float(), vmax.float(), lr)
+                ref_feat.detach().float(), vmin.float(), vmax.float(), lr, carry)
 
     def _forward(self, level, mono_depth, mono_valid, mono_edge, gray, z_prev, prob, u_hyp, cv,
-                 n_valid, src_std, num_src, ref_feat, vmin, vmax, logits_raw=None) -> LAPEOutput:
+                 n_valid, src_std, num_src, ref_feat, vmin, vmax, logits_raw=None, carry=None) -> LAPEOutput:
         cfg, lc = self.cfg, self.lcfg
         ad = self.adapters[level]
         want_center = level > 0
@@ -206,13 +223,23 @@ class LAPECascade(nn.Module):
         r_logit, r = ad.conf(F_mvs, stats)
         r_anchor = r.detach()
 
-        # ---- (1) RAC ------------------------------------------------------------
-        inv_bin = 1.0 / ((vmax - vmin).reshape(B).float() * dg)
-        rac = self.rac(zm, mv, z_prev, r_anchor, edge_bin, inv_bin, vmin, vmax, dg)
-        xv = rac.valid
-        x = depth_to_u(torch.where(xv, rac.z_rac, torch.ones_like(rac.z_rac)), vmin, vmax)
+        # ---- (1) RAC (or the carried mono: no refit) ------------------------------
+        if carry is None:
+            inv_bin = 1.0 / ((vmax - vmin).reshape(B).float() * dg)
+            # working grid of level l is stage max(l, 1): 2^(l-1) times the stage-1 grid
+            vs = float(lc.rac_vote_sigma) * 2.0 ** max(level - 1, 0)
+            rac = self.rac(zm, mv, z_prev, r_anchor, edge_bin, inv_bin, vmin, vmax, dg, vote_sigma=vs)
+            xv = rac.valid
+            x = depth_to_u(torch.where(xv, rac.z_rac, torch.ones_like(rac.z_rac)), vmin, vmax)
+        else:
+            xv = carry["valid"]
+            x = torch.where(xv, carry["u"], y)
         xv = xv & (x > -0.25) & (x < 1.25)
         x = torch.where(xv, x, y)
+        if carry is not None:
+            rac = carried_rac(x, xv, y, r_anchor, edge_bin,
+                              torch.where(xv, u_to_depth(x, vmin, vmax), torch.ones_like(x)), dg, self.rac.K,
+                              tau=cfg.global_ransac_tau, min_eff=cfg.global_min_eff)
         xvf = xv.float()
 
         # ---- edge barrier + shape embedding -----------------------------------
@@ -308,7 +335,7 @@ class LAPECascade(nn.Module):
             rac_a=rac.a, rac_b=rac.b, rac_ok=rac.ok, rac_n=rac.n_anchor, rac_model_map=rac.model_map,
             rac_supported=rac.supported, rac_delta=rac.delta, rac_split=rac.split, global_ok=rac.primary_ok,
             mvs_u=y, du=du, mvs_confidence=r, mvs_conf_logit=r_logit, edge=edge_bin,
-            mixture_weights_raw=pi, experts_u=experts, mono_valid=xvf)
+            mixture_weights_raw=pi, experts_u=experts, mono_valid=xvf, carry=carry)
         if self.use_gru:
             out.gru_alpha, out.gru_bt, out.gru_seq, out.gru_x0 = ga, gb, seq, (x + b0).detach()
         if not want_center:
@@ -362,7 +389,11 @@ class LAPECascade(nn.Module):
         are applied to the child-resolution DA3, so the detail comes from DA3, not from
         upsampling the parent prediction. Sigma / weights / flags are nearest-upsampled.
         The GRU expert's field is applied the same way; that one copy keeps its gradient
-        (``out.gru_child_u``, the child-resolution loss), the returned prior is detached."""
+        (``out.gru_child_u``, the child-resolution loss), the returned prior is detached.
+        With ``out.carry`` the base is the carried mono plus DA3's sub-grid detail (times the
+        carried local scale) instead of RAC on the child DA3, and ``pri["carry"]`` is the next
+        transition's start: the mono-only mixture mean of the lifted experts, its validity, and
+        the local scale A * (1 + weighted mean of the experts' alpha)."""
         with torch.no_grad():
             pri, xc, x_up, vc = self._lift(out, child_hw, mono_depth, mono_valid, vmin, vmax)
         if out.gru_bt is not None:
@@ -373,9 +404,23 @@ class LAPECascade(nn.Module):
             pri["mu"] = torch.cat([pri["mu"], u_g.detach()], dim=1)
             pri["valid"] = valid
             pri["w"] = normalized_weights(up(out.prior_w), valid)
+        if out.carry is not None:
+            with torch.no_grad():
+                up = lambda t_: upsample_nearest(t_.float(), child_hw)
+                w = pri["w"]
+                alphas = [torch.zeros_like(xc), up(out.win_alpha)]
+                if out.gru_alpha is not None:
+                    alphas.append(up(out.gru_alpha.detach()))
+                has = w.sum(dim=1, keepdim=True) > 0.5
+                m_next = torch.where(has, (w * pri["mu"]).sum(dim=1, keepdim=True), xc)
+                abar = (w * torch.cat(alphas, dim=1)).sum(dim=1, keepdim=True)
+                scale = (up(out.carry["scale"]) * (1.0 + abar)).clamp(*self.cfg.a_range)
+                pri["carry"] = {"u": m_next, "valid": vc, "scale": scale}
         return pri
 
     def _lift(self, out, child_hw, mono_depth, mono_valid, vmin, vmax):
+        if out.carry is not None:
+            return self._lift_carried(out, child_hw, mono_depth, mono_valid, vmin, vmax)
         B = mono_depth.shape[0]
         zc = sample_at_feature_pixels(mono_depth.float(), child_hw)
         mvc = (sample_at_feature_pixels(mono_valid.float(), child_hw) > 0.5) & torch.isfinite(zc) & (zc > 0)
@@ -390,6 +435,30 @@ class LAPECascade(nn.Module):
         up = lambda t_: upsample_nearest(t_.float(), child_hw)
         x_up = up(out.x)
         mu_w = xc + up(out.win_bt) + up(out.win_alpha) * (xc - x_up)
+        mu = torch.cat([xc, mu_w], dim=1)
+        valid = torch.cat([vc.float(), up(out.win_valid) * vc.float()], dim=1)
+        w = normalized_weights(up(out.prior_w[:, :NUM_MONO]), valid)
+        return {"mu": mu, "sigma": up(out.sigma.detach()), "w": w, "valid": valid,
+                "z_rac": z, "z_valid": vc, "delta": up(out.rac_delta), "split": up(out.rac_split),
+                "lfr_flag": up(out.lfr_flag) if out.lfr_flag is not None else torch.zeros_like(xc),
+                "lfr_soft": up(out.lfr_soft) if out.lfr_soft is not None else torch.zeros_like(xc)}, xc, x_up, vc
+
+    def _lift_carried(self, out, child_hw, mono_depth, mono_valid, vmin, vmax):
+        """``_lift`` for a carried mono: base = up(x) + A * (m_c - up(m_p)), m = the raw DA3 under
+        its stage-1 alignment on the parent / child grid (detail only where DA3 has both)."""
+        from models.moa.mv_mono import rac_mono_at
+        c = out.carry
+        hw = tuple(out.x.shape[-2:])
+        up = lambda t_: upsample_nearest(t_.float(), child_hw)
+        m_c, mv_c = rac_mono_at(c["rac"], mono_depth, mono_valid, child_hw, vmin, vmax, c["align"])
+        m_p, mv_p = rac_mono_at(c["rac"], mono_depth, mono_valid, hw, vmin, vmax, c["align"])
+        dv = mv_c & (up(mv_p) > 0.5)
+        detail = torch.where(dv, up(c["scale"]) * (m_c - up(m_p)), torch.zeros_like(m_c))
+        x_up = up(out.x)
+        vc = up(out.x_valid) > 0.5
+        xc = x_up + detail
+        z = torch.where(vc, u_to_depth(xc, vmin, vmax), torch.ones_like(xc))
+        mu_w = xc + up(out.win_bt) + up(out.win_alpha) * detail
         mu = torch.cat([xc, mu_w], dim=1)
         valid = torch.cat([vc.float(), up(out.win_valid) * vc.float()], dim=1)
         w = normalized_weights(up(out.prior_w[:, :NUM_MONO]), valid)

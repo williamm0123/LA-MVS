@@ -2,6 +2,9 @@
 
     python train_moa.py --profile umhpc --name MOA_v1 --epochs 15
     python train_moa.py --profile local --name moa_local --smoke          # synthetic batches
+    python train_moa.py --mv-mono lape --name MVM_LAPE    # multi-view mono stage 1 + LAPE stages 2-4
+    python train_moa.py --mv-mono gru  --name MVM_GRU     # multi-view mono stage 1 + ConvGRU stages 2-4
+    python train_moa.py --mv-mono lape_s2 --name MVM_LAPE_S2  # lape + two-pass stage 2 (global mono re-fit)
     torchrun --standalone --nproc-per-node=2 train_moa.py --profile umhpc --batch-size 2
 
 Run layout: log/experiments/<name>/{model/latest.pth, model/best.pth, tensorboard/}.
@@ -309,6 +312,18 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--lape", choices=["on", "off"], default=None,
                    help="LAPE (default on): RAC + calibrated experts + normal evidence + LFR + prior "
                         "fusion; off = the MoA cascade (prior only sets the window centres)")
+    p.add_argument("--mv-mono", choices=["off", "lape", "gru", "lape_s2"], default=None,
+                   help="multi-view mono prior at stage 1 (ref + top-k source DA3 warped to the reference, "
+                        "aligned to the RAC anchors, Gaussians + differences -> new stage-1 3D UNet), then "
+                        "lape = LAPE stages 2-4 as before, gru = ConvGRU alignment instead of LAPE, "
+                        "lape_s2 = lape + a two-pass stage 2 (global mono re-fitted to stage-2 pass A, "
+                        "learned low weight). "
+                        "Default off (base/config_moa.MVMonoConfig)")
+    p.add_argument("--mv-num-src", type=int, default=None, help="source views warped (default 2 = top-2)")
+    p.add_argument("--mv-gru-iters", default=None, metavar="T2,T3,T4",
+                   help="GRU branch: iterations of the transitions -> stage 2/3/4 (default 4,3,2)")
+    p.add_argument("--refine", choices=["on", "off"], default=None,
+                   help="final 1/2-res refinement (lape.refine, default on)")
     p.add_argument("--feat-backbone", choices=["da3", "dinov3"], default=None,
                    help="da3 (default): DA3 tokens feed the SVA and its head gives the online mono "
                         "depth; dinov3: the old DINOv3 + offline DA3 cache")
@@ -367,6 +382,27 @@ def build_config(args) -> MoAMVSConfig:
     moa = dataclasses.replace(cfg.moa, enabled=args.moa == "on")
     if args.lape is not None:
         cfg = dataclasses.replace(cfg, lape=dataclasses.replace(cfg.lape, enabled=args.lape == "on"))
+    if getattr(args, "refine", None) is not None:
+        cfg = dataclasses.replace(cfg, lape=dataclasses.replace(cfg.lape, refine=args.refine == "on"))
+    mv_upd = {}
+    if getattr(args, "mv_mono", None) is not None:
+        mv_upd["enabled"] = args.mv_mono != "off"
+        if args.mv_mono != "off":
+            mv_upd["branch"] = args.mv_mono
+    if getattr(args, "mv_num_src", None) is not None:
+        mv_upd["num_src"] = int(args.mv_num_src)
+    if getattr(args, "mv_gru_iters", None):
+        it = tuple(int(x) for x in args.mv_gru_iters.split(","))
+        if len(it) != 3:
+            raise SystemExit("--mv-gru-iters 需要三个值, 例如 4,3,2")
+        mv_upd["gru_iters"] = it
+    if mv_upd:
+        cfg = dataclasses.replace(cfg, mvmono=dataclasses.replace(cfg.mvmono, **mv_upd))
+    if cfg.mvmono.enabled and cfg.mvmono.branch == "gru":
+        # the GRU branch has no LAPE at all: record that in the snapshot (lape.refine still applies)
+        cfg = dataclasses.replace(cfg, lape=dataclasses.replace(cfg.lape, enabled=False))
+    if cfg.mvmono.enabled and cfg.train.num_views < 1 + cfg.mvmono.num_src:
+        raise SystemExit(f"--mv-mono 需要至少 1+{cfg.mvmono.num_src} 个视角, 现在 --num-views {cfg.train.num_views}")
     feat_upd = {}
     if args.feat_backbone is not None:
         feat_upd["backbone"] = args.feat_backbone
@@ -630,7 +666,7 @@ def _run(args, config_fn=build_config, datasets_fn=build_datasets) -> None:
                   model.da3_sva):
             if m is not None:
                 m.requires_grad_(False)
-    moa_ids = {id(p) for p in model.moa.parameters()} if model.moa is not None else set()
+    moa_ids = {id(p) for m in model.prior_modules() for p in m.parameters()}
     ref_ids = {id(p) for p in model.refiner.parameters()} if model.refiner is not None else set()
     params = {
         "backbone": [p for p in model.parameters() if p.requires_grad and id(p) not in moa_ids | ref_ids],
@@ -642,7 +678,7 @@ def _run(args, config_fn=build_config, datasets_fn=build_datasets) -> None:
           f"MoA {sum(p.numel() for p in params['moa']) / 1e6:.3f}M + "
           f"refine {sum(p.numel() for p in params['refine']) / 1e6:.3f}M params, "
           f"moa={'on' if model.moa is not None else 'off'} lape={'on' if model.lape_on else 'off'} "
-          f"feat={cfg.feat.backbone} sva_full={cfg.sva.full}")
+          f"mvmono={model.branch or 'off'} feat={cfg.feat.backbone} sva_full={cfg.sva.full}")
     optimizer = torch.optim.AdamW(all_params, lr=t.lr, weight_decay=t.weight_decay)
     scaler = (torch.amp.GradScaler("cuda") if (t.amp and t.amp_dtype == "fp16" and device.type == "cuda")
               else None)
@@ -833,8 +869,12 @@ def _run(args, config_fn=build_config, datasets_fn=build_datasets) -> None:
                 eta_h = sps * (max_steps - step) / 3600.0
                 mem = (f" mem={torch.cuda.max_memory_allocated(device) / 2 ** 30:.1f}G"
                        if device.type == "cuda" else "")
-                moa = "".join(f" c{s}={vals[f'moa{s}_err_center_mm']:.2f}/{vals[f'moa{s}_err_mvs_mm']:.2f}"
-                              for s in (2, 3, 4) if f"moa{s}_err_center_mm" in vals)
+                moa = "".join(f" c{s}={vals[f'{pre}{s}_err_center_mm']:.2f}/{vals[f'{pre}{s}_err_mvs_mm']:.2f}"
+                              for s in (2, 3, 4) for pre in ("moa", "mgru")
+                              if f"{pre}{s}_err_center_mm" in vals)
+                if "mv_ref_err_mm" in vals:      # aligned mono views (ref/src1/src2): error mm @ valid share
+                    moa += " mv=" + "/".join(f"{vals[f'mv_{n}_err_mm']:.1f}@{vals[f'mv_{n}_valid']:.2f}"
+                                             for n in ("ref", "src1", "src2") if f"mv_{n}_err_mm" in vals)
                 if rank() == 0:
                     print(f"[step {step} ep {epoch}] loss={vals['loss']:.4f} "
                           f"abs_err={vals.get('train_abs_err', float('nan')):.2f} "

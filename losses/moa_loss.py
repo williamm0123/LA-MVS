@@ -3,6 +3,8 @@
     L = sum_s w_s CE_s  +  sum_{s=2..4} lam_s (w_c L_center + w_sh L_shape + w_r L_conf)
         + LAPE: sigma NLL + prior-mixture NLL + GRU sequence / child-res / TV
         + refine: full-res sequence loss + confidence BCE
+        + mvmono: stage-1 anchor confidence BCE; GRU branch: sequence / child-grid centre /
+          sigma NLL / alpha TV per transition
 
 CE_s is the two-bin soft-label CE of each MVS stage, restricted to pixels whose
 GT lies inside that stage's window (a GT outside the window has no correct bin;
@@ -91,17 +93,19 @@ class MoALoss:
                     if fu is not None:
                         logs.update(fusion_diagnostics(st, fu, g, m & inside, s))
 
-        s1a = outputs.get("stage1a")
-        if s1a is not None:
-            hyp = s1a["depth_hypos"]
+        for key, w in (("1a", cfg.w_ce_stage1a), ("2a", cfg.w_ce_stage2a)):
+            sa = outputs.get(f"stage{key}")
+            if sa is None:
+                continue
+            hyp = sa["depth_hypos"]
             g, m = _gt_at(gt, mask, tuple(hyp.shape[-2:]))
             inside = (g >= hyp[:, :1]) & (g <= hyp[:, -1:])
-            ce = soft_label_cross_entropy(s1a["logits"], hyp, g[:, 0], (m & inside)[:, 0])
-            total = total + cfg.w_ce_stage1a * ce
-            logs["ce_s1a"] = ce.detach()
+            ce = soft_label_cross_entropy(sa["logits"], hyp, g[:, 0], (m & inside)[:, 0])
+            total = total + w * ce
+            logs[f"ce_s{key}"] = ce.detach()
             if diagnostics:
                 with torch.no_grad():
-                    logs["err_s1a_mm"] = _masked_mean((s1a["depth"] - g).abs(), m)
+                    logs[f"err_s{key}_mm"] = _masked_mean((sa["depth"] - g).abs(), m)
 
         # LAPE sigma calibration (Gaussian NLL, residual capped) + level-0 confidence
         for key in ("lape1", "moa2", "moa3", "moa4"):
@@ -218,6 +222,31 @@ class MoALoss:
                         logs[p + "lfr_rate"] = mo.lfr_flag.float().mean()
                         logs[p + "lfr_good"] = ((e_c < e_m) & f).float().sum() / f.float().sum().clamp_min(1)
 
+        for key, pre in (("mvmono", "mv_"), ("mvmono2", "mv2_")):
+            mvo = outputs.get(key)
+            if mvo is None:
+                continue
+            hw = tuple(mvo.mvs_u.shape[-2:])
+            g, m = _gt_at(gt, mask, hw)
+            u_gt = depth_to_u(torch.where(m, g, torch.ones_like(g)), vmin, vmax)
+            # stage 2: the target scale is the stage-1 bin (the accuracy RAC asks of an anchor)
+            du_t = mvo.du if key == "mvmono" else torch.full_like(mvo.du, self.du_global)
+            target = torch.exp(-(mvo.mvs_u - u_gt).abs() / (du_t + 1e-8)).detach()
+            l_conf = _masked_mean(F.binary_cross_entropy_with_logits(
+                mvo.mvs_conf_logit, target, reduction="none"), m)
+            total = total + cfg.w_mv_conf * l_conf
+            logs[pre + "conf"] = l_conf.detach()
+            if diagnostics:
+                logs.update(mvmono_diagnostics(mvo, g, m, vmin, vmax, pre))
+
+        for s in range(2, 5):
+            mg = outputs.get(f"mgru{s}")
+            if mg is None:
+                continue
+            l_g, lg = self._mgru_loss(mg, gt, mask, vmin, vmax, s, diagnostics)
+            total = total + l_g
+            logs.update(lg)
+
         rf = outputs.get("refine")
         if rf is not None and rf["seq"]:
             hw = tuple(rf["u0"].shape[-2:])
@@ -241,6 +270,79 @@ class MoALoss:
 
         logs["loss"] = total.detach()
         return total, logs
+
+    def _mgru_loss(self, mg, gt, mask, vmin, vmax, s: int, diagnostics: bool):
+        """GRU branch, transition -> stage s. Residuals in the parent stage's spacing (the unit the
+        child window is measured in), capped at ``sigma_nll_cap_bins`` spacings."""
+        cfg = self.cfg
+        p = f"mgru{s}_"
+        logs: dict[str, torch.Tensor] = {}
+        total = gt.new_zeros(())
+        cap = cfg.sigma_nll_cap_bins
+        hw = tuple(mg.mvs_u.shape[-2:])
+        g, m = _gt_at(gt, mask, hw)
+        u_gt = depth_to_u(torch.where(m, g, torch.ones_like(g)), vmin, vmax)
+        du = mg.du.clamp_min(1e-8)
+        if mg.seq:
+            T = len(mg.seq)
+            l_seq = sum(cfg.gru_gamma ** (T - 1 - t) * _masked_mean(_smooth_l1(((ut - u_gt) / du).clamp(-cap, cap)), m)
+                        for t, ut in enumerate(mg.seq))
+            ok = mg.x_valid & (mg.edge < 0.5)
+            l_tv = _tv(mg.alpha, ok.float())
+            # sigma of the final estimate: Gaussian NLL with Huber tails (as the LAPE sigma)
+            res = ((mg.seq[-1].detach() - u_gt) / du).clamp(-cap, cap)
+            sb = (mg.sigma / du).clamp_min(1e-3)
+            z = (res / sb).abs()
+            c = cfg.sigma_nll_huber
+            l_nll = _masked_mean(torch.log(sb) + torch.where(z <= c, 0.5 * z * z, c * z - 0.5 * c * c), m)
+            total = total + cfg.w_mgru * l_seq + cfg.w_mgru_tv * l_tv + cfg.w_mgru_nll * l_nll
+            logs.update({p + "seq": l_seq.detach(), p + "tv": l_tv.detach(), p + "nll": l_nll.detach()})
+        hc = tuple(mg.child_u.shape[-2:])
+        gc, mc = _gt_at(gt, mask, hc)
+        uc = depth_to_u(torch.where(mc, gc, torch.ones_like(gc)), vmin, vmax)
+        du_c = torch.nn.functional.interpolate(du, size=hc, mode="nearest")
+        if mg.seq:                                   # no GRU at this transition: nothing to train
+            l_child = _masked_mean(_smooth_l1(((mg.child_u - uc) / du_c).clamp(-cap, cap)), mc)
+            total = total + cfg.w_mgru_child * l_child
+            logs[p + "child"] = l_child.detach()
+        if diagnostics:
+            with torch.no_grad():
+                e_c = (u_to_depth(mg.center_u, vmin, vmax) - gc).abs()
+                e_m = (u_to_depth(torch.nn.functional.interpolate(mg.mvs_u, size=hc, mode="nearest"),
+                                  vmin, vmax) - gc).abs()
+                logs[p + "err_center_mm"] = _masked_mean(e_c, mc)
+                logs[p + "err_mvs_mm"] = _masked_mean(e_m, mc)
+                logs[p + "better_frac"] = _masked_mean((e_c < e_m).float(), mc)
+                logs[p + "lifted_frac"] = _masked_mean(mg.child_valid.float(), mc)
+                logs[p + "err0_mm"] = _masked_mean((u_to_depth(mg.u0, vmin, vmax) - g).abs(), m)
+                if mg.seq:
+                    logs[p + "errT_mm"] = _masked_mean((u_to_depth(mg.seq[-1], vmin, vmax) - g).abs(), m)
+                    logs[p + "sigma_bins"] = _masked_mean(mg.sigma / du, m)
+                    logs[p + "alpha_abs"] = _masked_mean(mg.alpha.abs(), m & mg.x_valid)
+        return total, logs
+
+
+@torch.no_grad()
+def mvmono_diagnostics(mvo, g, m, vmin, vmax, pre: str = "mv_") -> dict[str, torch.Tensor]:
+    """Its own grid: per aligned view (ref, src1, ...) error / validity, source warp funnel;
+    ``pre`` = mv_ (stage 1) / mv2_ (stage 2, also the learned global-mono gain)."""
+    out = {}
+    for v in range(mvo.z.shape[1]):
+        name = "ref" if v == 0 else f"src{v}"
+        vm = mvo.valid[:, v:v + 1] & m
+        out[f"{pre}{name}_err_mm"] = _masked_mean((mvo.z[:, v:v + 1] - g).abs(), vm)
+        out[f"{pre}{name}_valid"] = _masked_mean(vm.float(), m)
+    out[pre + "anchor_frac"] = (mvo.rac.anchor_w > 0).float().mean()
+    out[pre + "err_mvs_mm"] = _masked_mean((u_to_depth(mvo.mvs_u, vmin, vmax) - g).abs(), m)
+    if mvo.pre_ok.numel():
+        out[pre + "src_pre_ok"] = mvo.pre_ok.float().mean()
+        out[pre + "src_post_ok"] = mvo.post_ok.float().mean()
+        out[pre + "src_pre_a"] = mvo.pre_a.float().mean()
+        out[pre + "src_hit"] = mvo.warp_hit.float().mean()
+        out[pre + "src_visible"] = mvo.visible.float().mean()
+    if mvo.gain is not None:
+        out[pre + "global_gain"] = mvo.gain.detach().float()
+    return out
 
 
 @torch.no_grad()

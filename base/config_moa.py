@@ -140,6 +140,13 @@ class LAPEConfig:
     rac_max_models: int = 3
     rac_a_ratio: tuple[float, float] = (0.5, 2.0)
     rac_min_frac: float = 0.1
+    # dilate the DA3 edge 3x3 before excluding it from the anchor candidates (every level).
+    # Off: on E10 the ring held correct-MVS pixels almost exclusively (diag_anchor_funnel.py).
+    rac_edge_dilate: bool = False
+    # local model vote (sigma in stage-1 pixels, scaled to each level's grid): inside a region
+    # whose anchors span several models, each pixel takes the locally dominant model instead of
+    # the region-wide majority. 0 = region vote only (pre-2026-11-11 behaviour).
+    rac_vote_sigma: float = 2.0
     # (2) local experts: 3x3 dense, 7x7 dense, 11x11 on offsets {0, +-1, +-3, +-5}
     spatial_sigma: tuple[float, float, float] = (1.0, 2.0, 4.0)
     min_neff: tuple[float, float, float] = (3.0, 6.0, 8.0)   # Kish effective anchors per window
@@ -202,6 +209,63 @@ class LAPEConfig:
 
 
 @dataclass(frozen=True)
+class MVMonoConfig:
+    """Multi-view monocular prior at stage 1 + the cascade branch after it (models/moa/mv_mono.py).
+
+    ``enabled``: DA3's head runs on the reference and the top ``num_src`` source views
+    (pair.txt order = views 1..num_src). Stage 1 pass A (pure matching) -> anchors
+    (MVS confidence head + RAC, as LAPE level 0) -> the reference DA3 aligned by one global
+    affine (``align``); each source DA3 is pre-aligned with the anchors projected into it,
+    splatted (z-buffer) onto the reference stage-1 grid, visibility-filtered and re-aligned
+    (one affine) to the anchors on the reference grid. Three Gaussians (one per aligned view) + the two source-minus-reference
+    differences (+ per-view validity) are concatenated with the stage-1 cost volume and
+    regularised by a new 3D UNet -> stage 1.
+    ``branch`` (stages 2-4): ``lape`` = the LAPE transitions exactly as before (levels 1-3,
+    normal evidence, prior adapter, gamma fusion, refine); ``gru`` = no LAPE at all, a ConvGRU
+    per transition (M2Depth's MVS-guided alignment, conditioned on G^mvs = [CV, PV, |d2 PV|])
+    aligns the monocular depth to the MVS evidence and gives the next centre; ``lape_s2`` =
+    ``lape`` with a two-pass stage 2 (see ``s2_global_gain``).
+    """
+
+    enabled: bool = False
+    branch: str = "lape"                        # lape | gru | lape_s2
+    num_src: int = 2                            # source views whose DA3 is warped (top-k of pair.txt)
+    # warp + visibility
+    splat_stride: int = 1                       # splat every N-th full-res source pixel
+    splat_radius_px: float = 1.5                # a splat feeds a cell within this many pixels of its centre pixel
+    edge_dilate: int = 1                        # source DA3 edge (flying pixels) dilation before splatting
+    vis_min_hits: int = 2                       # a reference cell needs >= this many front splats
+    vis_front_bins: float = 1.0                 # a splat is "front" within this many stage-1 bins of the z-min
+    vis_occ_bins: float = 3.0                   # occluded: the source sees >= this many bins nearer (both proxies)
+    align: str = "global"                       # global: ONE affine per view (ref = RAC primary model,
+                                                # sources fitted to the anchors); RAC only picks anchors.
+                                                # region: ref by RAC region models, sources per model
+                                                # (piecewise: breaks the depth at region borders)
+    # mono volume
+    sigma_bins: float = 1.0                     # Gaussian std, stage-1 bins
+    diff_clip_bins: float = 8.0                 # source - reference difference, clipped, stage-1 bins
+    valid_channels: bool = True                 # + one validity channel per view
+    # stages 2-4 (both branches): each transition starts from the previous one's final mono
+    # (multi-scale local affine / ConvGRU result) lifted to its grid, as M2Depth reuses D^mono_K;
+    # off: every stage re-samples the raw DA3 and re-aligns it (LAPE: RAC per level)
+    carry_mono: bool = True
+    # branch lape_s2: stage 2 runs twice like stage 1. Pass A (plain UNet) -> RAC on the raw DA3
+    # at stage-2 resolution -> one global affine (mono1) + the top-k sources warped / aligned
+    # there -> [Gaussian(mono1) * gain, Gaussian(carried mono), source - mono1 differences,
+    # validity] + stage-2 cost volume -> a second UNet (own weights) -> stage 2. gain is learned,
+    # starting low so the re-fitted global mono only rescues what the network learns to trust.
+    s2_global_gain: float = 0.2
+    # GRU branch (one ConvGRU per transition -> stage 2 / 3 / 4)
+    gru_iters: tuple[int, int, int] = (4, 3, 2)
+    # inputs follow M2Depth's MVS-GA: G^mvs = [CV, PV, |d2 PV|], (D^mvs, C^mvs), D^mono_k
+    gru_hidden: int = 64
+    gru_alpha_step: float = 0.1
+    gru_b_step_bins: float = 2.0                # largest |d b~| per iteration, parent spacings
+    gru_init: str = "mono"                      # mono: D^mono_0 = aligned mono (as M2Depth); mvs: the parent
+                                                # MVS depth (ablation: then the GRU never sees the mono shape)
+
+
+@dataclass(frozen=True)
 class MoALossConfig:
     stage_weights: tuple[float, float, float, float] = (1.0, 1.0, 1.5, 2.0)
     moa_stage_weights: tuple[float, float, float] = (1.0, 1.0, 1.0)
@@ -212,6 +276,7 @@ class MoALossConfig:
     gt_edge_tau: float = 0.03
     # LAPE: deep supervision of stage-1 pass A, and the Gaussian NLL that calibrates sigma
     w_ce_stage1a: float = 0.5
+    w_ce_stage2a: float = 0.5                   # mvmono branch lape_s2: stage-2 pass A
     w_sigma_nll: float = 0.1
     sigma_nll_cap_bins: float = 20.0            # residuals beyond this (stage-1 bins) are capped
     sigma_nll_huber: float = 3.0                # NLL tails become linear beyond this many sigma
@@ -224,6 +289,12 @@ class MoALossConfig:
     w_refine: float = 2.0                       # final refinement, sequence loss at full resolution
     w_refine_conf: float = 0.2
     refine_cap: float = 8.0                     # supervise where |stage4 - GT| <= this many stage-4 spacings
+    # multi-view mono prior (mvmono): stage-1 anchor confidence head; GRU branch
+    w_mv_conf: float = 0.5
+    w_mgru: float = 1.0                         # sequence loss of the transition GRU (parent grid)
+    w_mgru_child: float = 1.0                   # lifted field = the child-stage centre (trains alpha)
+    w_mgru_tv: float = 0.02                     # edge-aware smoothness of alpha
+    w_mgru_nll: float = 0.1                     # sigma of the GRU output (refine input)
 
 
 @dataclass(frozen=True)
@@ -282,6 +353,7 @@ class MoAMVSConfig:
     moa: MoAConfig = field(default_factory=MoAConfig)
     feat: FeatureConfig = field(default_factory=FeatureConfig)
     lape: LAPEConfig = field(default_factory=LAPEConfig)
+    mvmono: MVMonoConfig = field(default_factory=MVMonoConfig)
     loss: MoALossConfig = field(default_factory=MoALossConfig)
     augment: AugmentConfig = field(default_factory=AugmentConfig)
     train: MoATrainConfig = field(default_factory=lambda: _train_profile(
@@ -295,7 +367,7 @@ def build_moa_config(profile: str | None = None) -> MoAMVSConfig:
 
 # Sections that define the network. Saved in every checkpoint and restored by
 # test_moa.py, so inference rebuilds exactly what was trained.
-ARCH_SECTIONS = ("fpn", "sva", "dino", "dino_fusion", "cascade", "moa", "feat", "lape")
+ARCH_SECTIONS = ("fpn", "sva", "dino", "dino_fusion", "cascade", "moa", "feat", "lape", "mvmono")
 
 # What a section means when a checkpoint predates it. A whole missing section is
 # not "today's default": moa1 / moa2 were trained with DINOv3 features, the offline
@@ -303,9 +375,11 @@ ARCH_SECTIONS = ("fpn", "sva", "dino", "dino_fusion", "cascade", "moa", "feat", 
 LEGACY_SECTIONS = {
     "feat": FeatureConfig(backbone="dinov3"),
     "lape": LAPEConfig(enabled=False),
+    "mvmono": MVMonoConfig(enabled=False),
 }
 # Fields whose absence in a snapshot means "trained before this module existed".
-LEGACY_FIELDS = {("lape", "gru"): False, ("lape", "refine"): False}
+LEGACY_FIELDS = {("lape", "gru"): False, ("lape", "refine"): False, ("lape", "rac_edge_dilate"): True,
+                 ("lape", "rac_vote_sigma"): 0.0}
 
 
 def _to_plain(v):
@@ -363,9 +437,11 @@ def apply_arch_snapshot(cfg: MoAMVSConfig, snapshot: dict) -> MoAMVSConfig:
             print(f"[config] 快照没有 {sec}.{fname} (旧 checkpoint): 按 {val!r} 重建")
     upd = {name: _from_dict(hints[name], snapshot[name]) for name in ARCH_SECTIONS if name in snapshot}
     legacy = {name: LEGACY_SECTIONS[name] for name in LEGACY_SECTIONS if name not in snapshot}
+    meaning = {"feat": "feat.backbone=dinov3 + 离线 DA3 缓存", "lape": "lape.enabled=False",
+               "mvmono": "mvmono.enabled=False (单视角单目)"}
     if legacy:
         print(f"[config] 快照里没有 {sorted(legacy)} 段 (旧 checkpoint): 按旧语义重建 "
-              f"(feat.backbone=dinov3 + 离线 DA3 缓存, lape.enabled=False)")
+              f"({', '.join(meaning.get(k, k) for k in sorted(legacy))})")
     out = dataclasses.replace(cfg, **upd, **legacy)
     missing = [f"{sec}.{f.name}={getattr(getattr(out, sec), f.name)!r}"
                for sec in ARCH_SECTIONS if sec in snapshot

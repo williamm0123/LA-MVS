@@ -3,7 +3,9 @@
 Factored out of ``MoA._forward`` (the q + RANSAC+Tukey block) so every stage can
 reuse the same selection. Inputs live at the stage resolution:
 
-    q      = r * mono_valid * (1 - dilate3x3(edge))      candidate weight
+    q      = r * mono_valid * (1 - edge)                 candidate weight
+             (edge dilated 3x3 first when ``edge_dilate``; off by default: on E10 the dilation ring
+             held correct-MVS pixels almost exclusively, diag_anchor_funnel.py)
     a, b   = ransac_tukey_global_affine(z_mono, z_mvs, q) global DA3 -> MVS fit
     weight = q * tukey(residual)                         0 where the fit failed
     anchor = weight > 0
@@ -48,20 +50,24 @@ class ReliableAnchor(nn.Module):
     """
 
     def __init__(self, tau: float = 0.5, min_eff: float = 64.0, max_models: int = 1,
-                 a_ratio: tuple[float, float] = (0.5, 2.0), min_frac: float = 0.1):
+                 a_ratio: tuple[float, float] = (0.5, 2.0), min_frac: float = 0.1,
+                 edge_dilate: bool = False):
         super().__init__()
         self.tau = float(tau)
         self.min_eff = float(min_eff)
         self.max_models = int(max_models)
         self.a_ratio = (float(a_ratio[0]), float(a_ratio[1]))
         self.min_frac = float(min_frac)
+        self.edge_dilate = bool(edge_dilate)
 
     @torch.no_grad()
     def forward(self, z_mono: torch.Tensor, mono_valid: torch.Tensor, z_mvs: torch.Tensor,
                 conf: torch.Tensor, edge_bin: torch.Tensor, inv_bin: torch.Tensor) -> RAOutput:
         """z_mono / mono_valid / z_mvs / conf / edge_bin: [B,1,H,W]; inv_bin [B] = 1 / ((vmax-vmin) * du_bin)."""
-        edge_dil = F.max_pool2d(edge_bin.float(), 3, stride=1, padding=1)
-        q = conf.float() * mono_valid.float() * (1.0 - edge_dil)
+        e = edge_bin.float()
+        if self.edge_dilate:
+            e = F.max_pool2d(e, 3, stride=1, padding=1)
+        q = conf.float() * mono_valid.float() * (1.0 - e)
         zm, zv = z_mono.float(), z_mvs.float()
         a, b, ok, w = ransac_tukey_global_affine(zm, zv, q, inv_bin, tau=self.tau,
                                                  min_eff=self.min_eff, return_weights=True)

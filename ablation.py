@@ -67,6 +67,8 @@ def parse_args(argv=None):
     # the preset is the architecture: refuse switches that would silently change it
     if args.moa != "on" or args.lape is not None or args.feat_backbone is not None:
         p.error("--moa / --lape / --feat-backbone are fixed by --exp")
+    if args.mv_mono not in (None, "off") or args.refine is not None:
+        p.error("--mv-mono / --refine are fixed by --exp (the ablation table is single-view LAPE)")
     if args.freeze_backbone or args.moa_dim or args.init_from:
         p.error("--freeze-backbone / --moa-dim / --init-from: ablations train from scratch at the default width")
     _, _, _, moa_on, feat, _, _ = EXPERIMENTS[args.exp]

@@ -126,7 +126,10 @@ def test_rac_two_surfaces_two_models_and_regions():
     edge = torch.zeros(1, 1, H, W)
     ring = fg ^ torch.nn.functional.max_pool2d(fg.float(), 3, 1, 1).bool()
     edge[ring] = 1.0
-    rac = RACAligner(tau=0.5, min_eff=16.0, max_models=3)
+    # 1-px edge ring: with the 3x3 dilation the two surfaces' candidates stay apart. Without it
+    # (the default since rac_edge_dilate=False) the refit primary absorbs the object's border
+    # pixels here and the second model falls under min_frac.
+    rac = RACAligner(tau=0.5, min_eff=16.0, max_models=3, edge_dilate=True)
     inv_bin = torch.tensor([1.0 / ((1 / 425 - 1 / 935) * DG)])
     vmin = torch.tensor(1.0 / 2000).view(1, 1, 1, 1)
     vmax = torch.tensor(1.0 / 300).view(1, 1, 1, 1)
@@ -137,6 +140,55 @@ def test_rac_two_surfaces_two_models_and_regions():
     assert float(err[fg].median()) < 1e-3 and float(err[~fg].median()) < 1e-3
     assert res.model_map[fg].unique().numel() == 1 and res.model_map[~fg & ~ring].unique().numel() == 1
     assert int(res.model_map[fg][0]) != int(res.model_map[~fg & ~ring][0])
+
+
+
+def test_rac_local_vote_splits_an_open_region():
+    # the object's edge is open at the bottom, so object and wall form one region; the region
+    # vote gives everything the wall's model, the local vote gives the object its own model
+    torch.manual_seed(3)
+    H, W = 48, 64
+    z_mono = 1.0 + torch.linspace(0, 1, W).view(1, 1, 1, W).expand(1, 1, H, W).clone()
+    fg = torch.zeros(1, 1, H, W, dtype=torch.bool)
+    fg[..., 10:38, 8:30] = True
+    z_mono[fg] += 2.0
+    z_mvs = torch.where(fg, 400.0 * z_mono - 150.0, 250.0 * z_mono + 200.0)
+    ring = fg ^ torch.nn.functional.max_pool2d(fg.float(), 3, 1, 1).bool()
+    ring[..., 30:, :] = False                            # no DA3 edge along the lower part
+    edge = ring.float()
+    inv_bin = torch.tensor([1.0 / ((1 / 425 - 1 / 935) * DG)])
+    vmin = torch.tensor(1.0 / 2000).view(1, 1, 1, 1)
+    vmax = torch.tensor(1.0 / 300).view(1, 1, 1, 1)
+    rac = RACAligner(tau=0.5, min_eff=16.0, max_models=3, edge_dilate=True)
+    args = (z_mono, torch.ones_like(z_mono, dtype=torch.bool), z_mvs, torch.ones_like(z_mono), edge,
+            inv_bin, vmin, vmax, DG)
+    reg = rac(*args)
+    loc = rac(*args, vote_sigma=2.0)
+    assert int(reg.ok.sum()) == 2
+    inner = fg & ~torch.nn.functional.max_pool2d((~fg).float(), 7, 1, 3).bool()
+    assert reg.model_map[inner].unique().numel() == 1 and reg.model_map[~fg].unique().numel() == 1
+    assert int(reg.model_map[inner][0]) == int(reg.model_map[~fg][0])          # region vote: one model
+    assert int(loc.model_map[inner].mode().values) != int(loc.model_map[~fg].mode().values)
+    err = (loc.z_rac - z_mvs).abs() / z_mvs
+    assert float(err[inner].median()) < 1e-3 and float(err[~fg].median()) < 1e-3
+
+
+def test_ra_edge_dilate_switch_only_changes_the_ring():
+    from models.moa.reliable_anchor import ReliableAnchor
+    H, W = 32, 32
+    z_mono = 1.0 + torch.linspace(0, 1, W).view(1, 1, 1, W).expand(1, 1, H, W).clone()
+    z_mvs = 250.0 * z_mono + 200.0
+    edge = torch.zeros(1, 1, H, W)
+    edge[..., 16, :] = 1.0
+    inv_bin = torch.tensor([1.0 / ((1 / 425 - 1 / 935) * DG)])
+    one = torch.ones_like(z_mono)
+    out = {d: ReliableAnchor(tau=0.5, min_eff=16.0, edge_dilate=d)(z_mono, one, z_mvs, one, edge, inv_bin)
+           for d in (True, False)}
+    ring = torch.zeros_like(edge, dtype=torch.bool)
+    ring[..., 15, :] = ring[..., 17, :] = True
+    assert not bool(out[True].anchor[ring].any()) and bool(out[False].anchor[ring].all())
+    assert not bool(out[False].anchor[edge > 0].any())
+    assert torch.equal(out[True].anchor[~ring], out[False].anchor[~ring])
 
 
 # --------------------------------------------------------------------------- prior evidence
