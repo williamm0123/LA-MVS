@@ -22,9 +22,12 @@
 #   BRANCH=lape_s2 sbatch --job-name=mvmds_lape_s2 scripts/train_mvmono_umhpc.sh  # 只训练 stage-2 两遍的 LAPE 分支
 #   EPOCHS=1 RUN_NAME=MVMDS_GRU_E1 BRANCH=gru sbatch --job-name=mvmds_gru scripts/train_mvmono_umhpc.sh   # 先看速度/显存
 #   MV_AGG=concat BRANCH=gru sbatch --job-name=mvm_gru scripts/train_mvmono_umhpc.sh   # 旧的固定槽位拼接
+#   DW=on BRANCH=lape sbatch --job-name=mvmdsdw_lape scripts/train_mvmono_umhpc.sh     # + stage-1 MVS 假设降权 (第 2b 点)
 #
-# RUN_NAME 默认: MV_AGG=deepsets -> MVMDS_<BRANCH>_DTU_E10, concat -> MVM_<BRANCH>_DTU_E10 (与 12-10 的作业同名)。
-# 续训 (FRESH=0) 且没给 MV_AGG 时, 按该 run 的 config.json 取; 快照里没有 mono_agg = deepsets 之前的 run = concat。
+# RUN_NAME 默认: MV_AGG=deepsets -> MVMDS_<BRANCH>_DTU_E10, concat -> MVM_<BRANCH>_DTU_E10 (与 12-10 的作业同名);
+#   DW=on 时前缀再加 DW (MVMDSDW_<BRANCH>_DTU_E10 / MVMDW_...)。
+# 续训 (FRESH=0) 且没给 MV_AGG / DW 时, 按该 run 的 config.json 取; 快照里没有 mono_agg = deepsets 之前的
+#   run = concat, 没有 dw 的 run = 不降权。
 #
 # 网络 (base/config_moa.MVMonoConfig, models/moa/mv_mono.py, 三个分支共用到 stage 1 为止):
 #   1 DA3 头在 ref + pair.txt 前 2 个源视角上推理单目深度 (DTU 训练不打乱源视角: 视角 1, 2 就是 top-2);
@@ -42,6 +45,14 @@
 #     MV_AGG=concat (旧, 12-10 的 MVM_* 作业): 3 个高斯 + 2 个 "源 - ref" 深度差 (bin, 截断 ±8)
 #         + 每个视角的有效通道, 按固定槽位拼接;
 #     lape_s2 的 stage-2 单目体积不受 MV_AGG 影响 (仍是固定槽位);
+#  2b DW=on (mvmono.dw, 默认 off): stage 1 降低第一遍 MVS 深度 y 所在假设的权重。
+#     s = s_A * min(1, max(1 - r, 无源) + 0.25 * s_B):
+#       s_A = |y - ref 单目| 软阈值 2 bin; r = 第一遍置信度; 无源 = cost volume 所有假设都没有源视角;
+#       s_B = 源视角单目与 ref 单目一致而 y 不一致 (比值软阈值 3), 只作加分 (T&T Auditorium ref35 右侧
+#             地面/墙面: 匹配源视角和单目源视角都看不到, 只能靠 ref 单目, 见 uprmvs01 test36);
+#     q = (1 - s) P_A + s M (M = 各有效视角单目高斯的平均) 与 s 一起作为 2 个通道接进 stage-1 UNet;
+#     DW_LOGIT=on (默认) 时 stage-1 logits 再加 gamma * clamp(log q - log P_A, ±4) (gamma 可学习, 初值 1,
+#     tensorboard 记作 mv_dw_gamma; 另有 mv_dw_frac / mv_dw_s_mean / mv_dw_mvs_wrong / mv_dw_mono_closer);
 #   3 三个分支的 stage 2-4 都逐级传递单目 (mvmono.carry_mono, 照 M2Depth 复用上一级的 D^mono_K):
 #     每次过渡从上一级调整后的最终单目开始, 不再把原始 DA3 重采样后重新 RAC 对齐; 上采样到下一级
 #     网格时加上 DA3 的亚网格细节 (乘以已累计的局部尺度)。
@@ -97,8 +108,17 @@ if [[ -n "$MV_AGG" && "$MV_AGG" != "deepsets" && "$MV_AGG" != "concat" ]]; then
     echo "MV_AGG 必须是 deepsets / concat (现在是 '${MV_AGG}')" >&2
     exit 2
 fi
+DW=${DW:-}                               # on | off; 空 = 新 run 关, 续训沿用该 run 的快照
+DW_LOGIT=${DW_LOGIT:-}                   # on | off; 空 = on (续训沿用快照)
+for v in DW DW_LOGIT; do
+    if [[ -n "${!v}" && "${!v}" != "on" && "${!v}" != "off" ]]; then
+        echo "$v 必须是 on / off (现在是 '${!v}')" >&2
+        exit 2
+    fi
+done
 RUN_PREFIX=MVMDS
 [[ "$MV_AGG" == "concat" ]] && RUN_PREFIX=MVM
+[[ "$DW" == "on" ]] && RUN_PREFIX=${RUN_PREFIX}DW
 RUN_NAME=${RUN_NAME:-${RUN_PREFIX}_${BRANCH_UC}_DTU_E10}
 JOB_NAME=${SLURM_JOB_NAME:-$(echo "$RUN_PREFIX" | tr '[:upper:]' '[:lower:]')_$BRANCH}
 EPOCHS=${EPOCHS:-10}
@@ -151,6 +171,17 @@ if [[ -z "$MV_AGG" ]]; then
         echo "=== 续训: $RUN_DIR/config.json -> MV_AGG=$MV_AGG ==="
     fi
 fi
+if [[ -z "$DW" || -z "$DW_LOGIT" ]]; then
+    D_DW=off
+    D_LOGIT=on
+    if [[ "$FRESH" != "1" && -f "$RUN_DIR/config.json" ]]; then
+        # 续训沿用该 run 的降权开关 (快照里没有 = 12-11 之前的 run = 不降权)
+        read -r D_DW D_LOGIT < <(python -c 'import json, sys; m = json.load(open(sys.argv[1])).get("mvmono", {}); print("on" if m.get("dw", False) else "off", "on" if m.get("dw_logit", True) else "off")' "$RUN_DIR/config.json")
+        echo "=== 续训: $RUN_DIR/config.json -> DW=$D_DW DW_LOGIT=$D_LOGIT ==="
+    fi
+    DW=${DW:-$D_DW}
+    DW_LOGIT=${DW_LOGIT:-$D_LOGIT}
+fi
 if [[ "$FRESH" == "1" ]]; then
     if [[ -e "$RUN_DIR" ]]; then
         RECENT=$(find "$RUN_DIR" -type f -mmin -60 -print -quit 2>/dev/null || true)
@@ -173,7 +204,7 @@ echo "=================================================================="
 echo " mvmono DTU  branch=$BRANCH  run=$RUN_NAME  job=${SLURM_JOB_ID:-manual} ($JOB_NAME)  host=$(hostname)"
 echo " git=${GIT_SHA:0:12}  dirty=$([[ -n $(git status --porcelain 2>/dev/null) ]] && echo yes || echo no)  chain=$CHAIN/$MAX_CHAIN  fresh=$FRESH  resume=$RESUME"
 echo " epochs=$EPOCHS steps=$STEPS per_gpu_batch=$PER_GPU_BATCH global_batch=$GLOBAL_BATCH gpus=$NPROC views=$NUM_VIEWS"
-echo " mono src views=$MV_NUM_SRC  agg=$MV_AGG  gru_iters=$MV_GRU_ITERS (gru only)  refine=$REFINE  warp=$WARP_CHANNELS da3_res=$DA3_RES"
+echo " mono src views=$MV_NUM_SRC  agg=$MV_AGG  dw=$DW (logit $DW_LOGIT)  gru_iters=$MV_GRU_ITERS (gru only)  refine=$REFINE  warp=$WARP_CHANNELS da3_res=$DA3_RES"
 echo " lr=$LR warmup=$WARMUP_STEPS seed=$SEED"
 echo "=================================================================="
 nvidia-smi -L || true
@@ -201,6 +232,7 @@ args=(
     --name "$RUN_NAME"
     --moa on --lape on --feat-backbone da3 --da3-process-res "$DA3_RES"
     --mv-mono "$BRANCH" --mv-num-src "$MV_NUM_SRC" --mv-agg "$MV_AGG" --mv-gru-iters "$MV_GRU_ITERS" --refine "$REFINE"
+    --mv-dw "$DW" --mv-dw-logit "$DW_LOGIT"
     --warp-channels "$WARP_CHANNELS"
     --batch-size "$PER_GPU_BATCH"
     --val-batch-size "$VAL_BATCH_SIZE"
@@ -245,13 +277,13 @@ trap - USR1 TERM
 
 if [[ $RC -eq 124 ]]; then
     if [[ $CHAIN -ge $MAX_CHAIN ]]; then
-        echo "=== 已续投 $CHAIN 次 (MAX_CHAIN=$MAX_CHAIN), 不再自动续投; 手动: FRESH=0 BRANCH=$BRANCH MV_AGG=$MV_AGG RUN_NAME=$RUN_NAME sbatch --job-name=$JOB_NAME $0 ===" >&2
+        echo "=== 已续投 $CHAIN 次 (MAX_CHAIN=$MAX_CHAIN), 不再自动续投; 手动: FRESH=0 BRANCH=$BRANCH MV_AGG=$MV_AGG DW=$DW DW_LOGIT=$DW_LOGIT RUN_NAME=$RUN_NAME sbatch --job-name=$JOB_NAME $0 ===" >&2
         exit 1
     fi
     NEXT=$((CHAIN + 1))
     echo "=== 超时存档完成, 续投第 $NEXT 次 ==="
     sbatch --job-name="$JOB_NAME" \
-        --export=ALL,FRESH=0,CHAIN=$NEXT,BRANCH=$BRANCH,RUN_NAME=$RUN_NAME,PER_GPU_BATCH=$PER_GPU_BATCH,LR=$LR,EPOCHS=$EPOCHS,STEPS=$STEPS,WARP_CHANNELS=$WARP_CHANNELS,DA3_RES=$DA3_RES,NUM_VIEWS=$NUM_VIEWS,MV_NUM_SRC=$MV_NUM_SRC,MV_AGG=$MV_AGG,MV_GRU_ITERS=$MV_GRU_ITERS,REFINE=$REFINE,SEED=$SEED \
+        --export=ALL,FRESH=0,CHAIN=$NEXT,BRANCH=$BRANCH,RUN_NAME=$RUN_NAME,PER_GPU_BATCH=$PER_GPU_BATCH,LR=$LR,EPOCHS=$EPOCHS,STEPS=$STEPS,WARP_CHANNELS=$WARP_CHANNELS,DA3_RES=$DA3_RES,NUM_VIEWS=$NUM_VIEWS,MV_NUM_SRC=$MV_NUM_SRC,MV_AGG=$MV_AGG,DW=$DW,DW_LOGIT=$DW_LOGIT,MV_GRU_ITERS=$MV_GRU_ITERS,REFINE=$REFINE,SEED=$SEED \
         "$PROJECT_DIR/scripts/train_mvmono_umhpc.sh"
     exit 0
 fi

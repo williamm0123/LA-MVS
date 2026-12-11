@@ -36,7 +36,18 @@
         g_v (as above), d_j = clip((u_src_j - u_ref) / du, +-C) / C (j = 1 .. k, broadcast over D),
         m_v = valid_v (optional, broadcast over D)
 
-Everything except the confidence head is geometry without gradients (as RAC).
+``mvmono.dw`` (stage 1): the pass-A hypothesis is downweighted where it is far from the reference
+mono and matching has no support there (``_downweight``; y = pass-A depth, m_v = aligned views, bins):
+    s_A = soft(|y - m0| >= dw_tau_bins),  s_B = soft(|y - m0| / (max_j |m_j - m0| + 0.5) >= dw_b_tau)
+    s   = s_A * min(1, max(1 - r, no_src) + dw_b_bonus * s_B)      no_src = n_valid = 0 at every hypothesis
+    q   = (1 - s) P_A + s M,  M = mean over the valid views of their Gaussian bin mass (renormalised)
+    -> the network appends [q, s] to the stage-1 UNet input and (dw_logit) adds
+       gamma * clamp(log(q + eps) - log(P_A + eps), +-dw_delta_max) to its logits (0 where s = 0).
+    soft(x >= tau) = sigmoid((log x - log tau) / 0.25). B only adds: on T&T the views pass A misses
+    are mostly the ones the top-2 sources do not see either (test36), and on BlendedMVS sources that
+    agree with m0 against pass A were nearly always wrong together with it (test35).
+
+Everything except the confidence head (and the learned gamma) is geometry without gradients (as RAC).
 
 ``stage = 2`` (mvmono branch lape_s2): the same geometry on the stage-2 grid, anchored to the
 stage-2 pass-A depth (own confidence head), but the volume lives on the stage-2 windows:
@@ -68,6 +79,9 @@ from models.moa.prior_evidence import bin_edges
 from models.moa.rac import RACAligner, RACResult
 
 U_LO, U_HI = -0.25, 1.25          # accepted u range of an aligned mono depth (as LAPE)
+DW_TEMP = 0.25                     # soft thresholds of mvmono.dw, in log units
+DW_B_FLOOR_BINS = 0.5              # B: floor of the source disagreement, stage-1 bins
+DW_EPS = 1e-3                      # floor of q and P_A in the log-ratio correction
 
 
 @dataclass
@@ -93,6 +107,13 @@ class MVMonoOutput:
     warp_hit: torch.Tensor        # cell got any splat
     visible: torch.Tensor         # after the visibility filter
     gain: torch.Tensor | None = None   # stage 2: learned weight of the global-mono Gaussian
+    # mvmono.dw (stage 1, no grad): gate s [B,1,h,w], mixture q / log-ratio delta [B,D,h,w],
+    # no_src [B,1,h,w] (no source view at any hypothesis); dw_gamma is set by the network
+    dw_s: torch.Tensor | None = None
+    dw_q: torch.Tensor | None = None
+    dw_delta: torch.Tensor | None = None
+    dw_nosrc: torch.Tensor | None = None
+    dw_gamma: torch.Tensor | None = None
 
 
 # --------------------------------------------------------------------------- geometry helpers
@@ -217,6 +238,30 @@ class MonoSetEncoder(nn.Module):
         return torch.cat([f_mean, f_max, frac], dim=1)
 
 
+class DownweightGamma(nn.Module):
+    """mvmono.dw_logit: the learned weight gamma = softplus(raw) of the stage-1 log-ratio
+    correction, logits + gamma * delta (delta = clamp(log q - log P_A), 0 where s = 0). Sits in the
+    network's backbone group: it is trained by the stage-1 cross-entropy, not by a prior loss."""
+
+    def __init__(self, gamma0: float = 1.0) -> None:
+        super().__init__()
+        g = max(float(gamma0), 1e-4)
+        self.raw = nn.Parameter(torch.tensor(math.log(math.expm1(g))))
+
+    @property
+    def gamma(self) -> torch.Tensor:
+        return F.softplus(self.raw)
+
+    def fuse(self, delta: torch.Tensor):
+        """The decoder's branch_prior callback: logits_raw [B,D,h,w] -> logits_raw + gamma * delta."""
+        gamma = self.gamma
+
+        def apply(logits: torch.Tensor) -> torch.Tensor:
+            return logits + (gamma * delta).to(logits.dtype)
+
+        return apply
+
+
 # --------------------------------------------------------------------------- module
 class MultiViewMono(nn.Module):
     def __init__(self, mcfg, lcfg, vcfg, num_groups: int, num_depths_stage1: int, stage: int = 1) -> None:
@@ -236,6 +281,7 @@ class MultiViewMono(nn.Module):
             raise ValueError(f"mvmono.mono_agg must be deepsets / concat, got {vcfg.mono_agg!r}")
         # the stage-2 volume (branch lape_s2) keeps its fixed channels
         self.deepsets = self.stage == 1 and str(vcfg.mono_agg) == "deepsets"
+        self.dw = self.stage == 1 and bool(vcfg.dw)
         self.evidence = MVSEvidenceEncoder(num_groups, dim=mcfg.evidence_dim, hidden=mcfg.evidence_hidden)
         self.conf = MVSConfidenceHead(mcfg.evidence_dim, hidden=mcfg.conf_hidden)
         self.rac = RACAligner(tau=mcfg.global_ransac_tau, min_eff=mcfg.global_min_eff,
@@ -244,13 +290,14 @@ class MultiViewMono(nn.Module):
 
     @property
     def num_channels(self) -> int:
-        """Channels this module adds to the decoder input (deepsets: after MonoSetEncoder)."""
+        """Channels this module adds to the decoder input (deepsets: after MonoSetEncoder; dw: + [q, s])."""
         V = 1 + self.num_src
         if self.stage == 2:                     # g_glob, g_carry, diffs, validity (+ carried)
             return 2 + self.num_src + ((V + 1) if self.vcfg.valid_channels else 0)
+        dw = 2 if self.dw else 0
         if self.deepsets:                       # masked mean + max of phi, n_valid / V
-            return 2 * int(self.vcfg.set_dim) + 1
-        return V + self.num_src + (V if self.vcfg.valid_channels else 0)
+            return 2 * int(self.vcfg.set_dim) + 1 + dw
+        return V + self.num_src + (V if self.vcfg.valid_channels else 0) + dw
 
     @property
     def global_gain(self) -> torch.Tensor | None:
@@ -298,6 +345,11 @@ class MultiViewMono(nn.Module):
                     raise ValueError("stage-2 MultiViewMono needs the carried mono (carry_u / carry_valid)")
                 geo["volume"] = self._volume2(u_hyp.detach().float(), geo["u"], geo["valid"],
                                               carry_u.detach().float(), carry_valid.detach().bool())
+            if self.dw:
+                s, q, delta, nosrc = self._downweight(
+                    prob.detach().float(), u_hyp.detach().float(), depth_to_u(z_mvs.detach().float(), vmin, vmax),
+                    r.detach(), cvo.n_valid.detach().float(), geo["u"], geo["valid"])
+                geo.update(dw_s=s, dw_q=q, dw_delta=delta, dw_nosrc=nosrc)
         y = depth_to_u(z_mvs.detach(), vmin, vmax)
         return MVMonoOutput(mvs_u=y, du=du, mvs_confidence=r, mvs_conf_logit=r_logit, gain=self.global_gain, **geo)
 
@@ -462,6 +514,42 @@ class MultiViewMono(nn.Module):
                 b_pix = torch.where(use, bk.view(B, 1, 1, 1), b_pix)
                 ok_pix = ok_pix | use
         return a, ok_pix.flatten(1).any(1), a_pix, b_pix, ok_pix
+
+    # ------------------------------------------------------------------ pass-A downweighting
+    @torch.no_grad()
+    def _downweight(self, prob, u_hyp, y, r, n_valid, u, valid):
+        """mvmono.dw (module docstring). prob / u_hyp / n_valid [B,D,h,w] (pass A); y / r [B,1,h,w];
+        u / valid [B,V,h,w] (aligned views, ref first). Returns s [B,1,h,w], q / delta [B,D,h,w],
+        no_src [B,1,h,w] (float)."""
+        vc = self.vcfg
+        dg = self.du_global
+
+        def soft_ge(x, tau):
+            return torch.sigmoid((x.clamp_min(1e-6).log() - math.log(float(tau))) / DW_TEMP)
+
+        ub, yb = u / dg, y / dg
+        v0 = valid[:, :1]
+        em = (yb - ub[:, :1]).abs()
+        s_a = soft_ge(em, vc.dw_tau_bins) * v0.float()
+        no_src = (n_valid.amax(1, keepdim=True) <= 0).float()
+        gate = torch.maximum(1.0 - r.float(), no_src)
+        if u.shape[1] > 1:
+            vs = valid[:, 1:] & v0
+            d = torch.where(vs, (ub[:, 1:] - ub[:, :1]).abs(), torch.zeros_like(ub[:, 1:]))
+            s_b = soft_ge(em / (d.amax(1, keepdim=True) + DW_B_FLOOR_BINS), vc.dw_b_tau) * vs.any(1, keepdim=True)
+            gate = gate + float(vc.dw_b_bonus) * s_b
+        s = s_a * gate.clamp(0.0, 1.0)
+        # M: the views' Gaussians, averaged over the valid views and renormalised on the axis
+        G = gaussian_bin_mass(u_hyp, u, float(vc.sigma_bins) * dg, valid)          # [B,V,D,h,w]
+        M = G.sum(1) / valid.float().sum(1, keepdim=True).clamp_min(1.0)
+        mass = M.sum(1, keepdim=True)
+        M = M / mass.clamp_min(1e-6)
+        s = s * (mass > 0.5).float()            # the views' mass mostly outside the axis: leave pass A
+        P = prob / prob.sum(1, keepdim=True).clamp_min(1e-8)
+        q = (1.0 - s) * P + s * M
+        dmax = float(vc.dw_delta_max)
+        delta = ((q + DW_EPS).log() - (P + DW_EPS).log()).clamp(-dmax, dmax)
+        return s, q, delta, no_src
 
     # ------------------------------------------------------------------ volume
     def _volume(self, u_hyp, u, valid):

@@ -342,6 +342,20 @@ def mvmono_diagnostics(mvo, g, m, vmin, vmax, pre: str = "mv_") -> dict[str, tor
         out[pre + "src_visible"] = mvo.visible.float().mean()
     if mvo.gain is not None:
         out[pre + "global_gain"] = mvo.gain.detach().float()
+    if mvo.dw_s is not None:
+        # mvmono.dw: how much of the pass-A hypothesis is moved, and whether it should have been
+        u_gt = depth_to_u(torch.where(m, g, torch.ones_like(g)), vmin, vmax)
+        du = mvo.du.clamp_min(1e-8)
+        e_mvs = (mvo.mvs_u - u_gt).abs() / du
+        e_ref = (mvo.u[:, :1] - u_gt).abs() / du
+        fl = (mvo.dw_s > 0.5) & m
+        out[pre + "dw_s_mean"] = _masked_mean(mvo.dw_s, m)
+        out[pre + "dw_frac"] = _masked_mean(fl.float(), m)
+        out[pre + "dw_nosrc"] = mvo.dw_nosrc.float().mean()
+        out[pre + "dw_mvs_wrong"] = _masked_mean((e_mvs >= 2.0).float(), fl)       # flagged: pass A >= 2 bins off
+        out[pre + "dw_mono_closer"] = _masked_mean((e_ref < e_mvs).float(), fl & mvo.valid[:, :1])
+        if mvo.dw_gamma is not None:
+            out[pre + "dw_gamma"] = mvo.dw_gamma.float()
     return out
 
 

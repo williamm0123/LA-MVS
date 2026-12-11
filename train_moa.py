@@ -324,6 +324,13 @@ def build_parser() -> argparse.ArgumentParser:
                    help="how the views' monocular volumes enter the stage-1 UNet: deepsets (default) = "
                         "shared 3D conv per view + masked mean/max over the views; concat = the old "
                         "fixed view slots")
+    p.add_argument("--mv-dw", choices=["on", "off"], default=None,
+                   help="stage 1: downweight the pass-A hypothesis where it is far from the reference mono and "
+                        "matching has no support (low MVS confidence / no source view); sources agreeing with "
+                        "the reference mono add to it. Its mixture with the views' mono Gaussians enters the "
+                        "stage-1 UNet. Default off (mvmono.dw)")
+    p.add_argument("--mv-dw-logit", choices=["on", "off"], default=None,
+                   help="with --mv-dw on: also add gamma * (log q - log P_A) to the stage-1 logits (default on)")
     p.add_argument("--mv-gru-iters", default=None, metavar="T2,T3,T4",
                    help="GRU branch: iterations of the transitions -> stage 2/3/4 (default 4,3,2)")
     p.add_argument("--refine", choices=["on", "off"], default=None,
@@ -397,6 +404,10 @@ def build_config(args) -> MoAMVSConfig:
         mv_upd["num_src"] = int(args.mv_num_src)
     if getattr(args, "mv_agg", None) is not None:
         mv_upd["mono_agg"] = args.mv_agg
+    if getattr(args, "mv_dw", None) is not None:
+        mv_upd["dw"] = args.mv_dw == "on"
+    if getattr(args, "mv_dw_logit", None) is not None:
+        mv_upd["dw_logit"] = args.mv_dw_logit == "on"
     if getattr(args, "mv_gru_iters", None):
         it = tuple(int(x) for x in args.mv_gru_iters.split(","))
         if len(it) != 3:

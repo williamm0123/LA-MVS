@@ -569,3 +569,88 @@ def test_lape_s2_needs_the_carried_mono():
     import pytest
     with pytest.raises(ValueError):
         _net("lape_s2", carry_mono=False)
+
+
+# --------------------------------------------------------------------------- mvmono.dw (stage 1)
+def test_downweight_gate_and_mixture():
+    """s = s_A * min(1, max(1 - r, no_src) + dw_b_bonus * s_B); q = (1 - s) P_A + s M."""
+    from models.moa.mv_mono import gaussian_bin_mass
+    cfg = _cfg(num_src=1, dw=True)
+    mv = MultiViewMono(cfg.moa, cfg.lape, cfg.mvmono, cfg.cascade.num_groups, cfg.cascade.num_depths[0]).eval()
+    assert mv.dw and mv.num_channels == 2 * cfg.mvmono.set_dim + 1 + 2
+    D, dg, n = cfg.cascade.num_depths[0], mv.du_global, 6
+    u_hyp = stage1_u_hypotheses(1, D, (1, n), torch.device("cpu"))
+    y = torch.full((1, 1, 1, n), 20.0 * dg)
+    # px: 0 far + low r | 1 far, confident | 2 far, no source view | 3 agrees with m0 (0.5 bin)
+    #     4 far, confident, the source agrees with m0 (B) | 5 far, confident, the source disagrees
+    m0 = torch.tensor([30.0, 30.0, 30.0, 20.5, 30.0, 30.0]) * dg
+    m1 = torch.tensor([0.0, 0.0, 0.0, 0.0, 30.2, 25.0]) * dg
+    v1 = torch.tensor([False, False, False, False, True, True])
+    r = torch.tensor([0.1, 0.95, 0.95, 0.0, 0.95, 0.95]).view(1, 1, 1, n)
+    n_valid = torch.ones(1, D, 1, n)
+    n_valid[..., 2] = 0.0
+    u = torch.stack([m0, m1]).view(1, 2, 1, n)
+    valid = torch.stack([torch.ones(n, dtype=torch.bool), v1]).view(1, 2, 1, n)
+    P = gaussian_bin_mass(u_hyp, y, dg, torch.ones_like(y, dtype=torch.bool))[:, 0]
+    P = P / P.sum(1, keepdim=True)
+    s, q, delta, no_src = mv._downweight(P, u_hyp, y, r, n_valid, u, valid)
+    s = s.flatten()
+    assert float(s[0]) > 0.85 and float(s[1]) < 0.1 and float(s[2]) > 0.95 and float(s[3]) < 0.05
+    assert 0.2 < float(s[4]) < 0.35 and float(s[5]) < 0.1                # B only adds dw_b_bonus
+    assert no_src.flatten().tolist() == [0.0, 0.0, 1.0, 0.0, 0.0, 0.0]
+    assert torch.allclose(q.sum(1), torch.ones(1, 1, n), atol=1e-4)
+    k = q.argmax(1)[0, 0]                                                 # [n]
+    uk = u_hyp[0, :, 0].gather(0, k.view(1, n)).flatten()
+    assert abs(float(uk[2]) - float(m0[2])) <= dg and abs(float(uk[1]) - float(y.flatten()[1])) <= dg
+    assert float(delta[..., 3].abs().max()) < 0.1                       # s ~ 0: no correction
+    assert float(delta.abs().max()) <= cfg.mvmono.dw_delta_max + 1e-6
+
+
+def test_network_mvmono_dw_forward_backward():
+    from losses.moa_loss import MoALoss
+    for agg, base in (("deepsets", None), ("concat", 3 + 2 + 3)):
+        cfg, net = _net("lape", dw=True, mono_agg=agg)
+        base = 2 * cfg.mvmono.set_dim + 1 if base is None else base
+        assert net.mv.dw and net.mono_dw is not None
+        assert net.mono_decoder.unet.input.conv.weight.shape[1] == cfg.cascade.num_groups + 1 + base + 2
+        prior_ids = {id(p) for m in net.prior_modules() for p in m.parameters()}
+        assert not any(id(p) in prior_ids for p in net.mono_dw.parameters())   # backbone group
+    net.train()
+    b = _gt_batch()
+    out = net(b)
+    mvo, st = out["mvmono"], out["stage1"]
+    D = cfg.cascade.num_depths[0]
+    assert mvo.dw_q.shape[1] == D and mvo.dw_s.shape[1] == 1 and mvo.dw_delta.shape == mvo.dw_q.shape
+    assert torch.allclose(mvo.dw_q.sum(1), torch.ones_like(mvo.dw_q[:, 0]), atol=1e-4)
+    # the stage-1 logits are the UNet's plus gamma * delta (the decoder max-shifts per pixel)
+    diff = st["logits"].float() - st["logits_raw"].float() - float(net.mono_dw.gamma) * mvo.dw_delta
+    assert float((diff - diff.mean(1, keepdim=True)).abs().max()) < 1e-3
+    loss, logs = MoALoss(cfg.loss, cfg.cascade.num_depths[0])(out, b, diagnostics=True)
+    assert torch.isfinite(loss) and "mv_dw_frac" in logs and "mv_dw_gamma" in logs and "mv_dw_s_mean" in logs
+    loss.backward()
+    assert net.mono_dw.raw.grad is not None
+    # dw_logit off: inputs only, no gamma
+    cfg2, net2 = _net("gru", dw=True, dw_logit=False)
+    assert net2.mono_dw is None
+    net2.eval()
+    with torch.no_grad():
+        o2 = net2(_gt_batch())
+    assert o2["mvmono"].dw_q is not None and o2["mvmono"].dw_gamma is None
+    assert torch.isfinite(o2["stage1"]["depth"]).all()
+
+
+def test_snapshot_before_dw_rebuilds_without_it():
+    from base.config_moa import fill_legacy_fields
+    import train_moa
+    snap = arch_snapshot(_cfg(branch="lape"))
+    for k in [k for k in snap["mvmono"] if k.startswith("dw")]:
+        snap["mvmono"].pop(k)
+    assert not apply_arch_snapshot(build_moa_config("local"), snap).mvmono.dw
+    assert fill_legacy_fields(snap) == arch_snapshot(_cfg(branch="lape"))      # old runs resume unchanged
+    args = train_moa.parse_args(["--profile", "local", "--num-views", "5", "--mv-mono", "lape", "--mv-dw", "on"])
+    cfg = train_moa.build_config(args)
+    assert cfg.mvmono.dw and cfg.mvmono.dw_logit
+    args = train_moa.parse_args(["--profile", "local", "--mv-mono", "gru", "--mv-dw", "on", "--mv-dw-logit", "off"])
+    cfg = train_moa.build_config(args)
+    assert cfg.mvmono.dw and not cfg.mvmono.dw_logit
+    assert not train_moa.build_config(train_moa.parse_args(["--profile", "local", "--mv-mono", "lape"])).mvmono.dw

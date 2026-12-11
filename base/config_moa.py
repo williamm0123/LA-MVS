@@ -252,6 +252,21 @@ class MVMonoConfig:
     diff_clip_bins: float = 8.0                 # concat: source - reference difference, clipped, stage-1
                                                 # bins; deepsets: hypothesis offset clipped at this many sigma
     valid_channels: bool = True                 # concat: + one validity channel per view
+    # stage 1: downweight the pass-A hypothesis (MultiViewMono._downweight). Where the pass-A depth
+    # y is far from the reference mono m0 (A) and matching has no support there — low MVS
+    # confidence r, or no source view at any hypothesis — its mass goes to the views' mono
+    # Gaussians; sources whose mono agrees with m0 while y does not (B) only add to the gate:
+    #   s = s_A * min(1, max(1 - r, no_src) + dw_b_bonus * s_B)
+    #   q = (1 - s) P_A + s M            M = mean of the valid views' Gaussian bin masses
+    #   stage-1 UNet input += [q, s];  dw_logit: logits += gamma * clamp(log q - log P_A, +-dw_delta_max)
+    # (T&T Auditorium ref35: the right wall / floor no source sees, test36; off = old runs)
+    dw: bool = False
+    dw_tau_bins: float = 2.0                    # A: soft threshold of |y - m0|, stage-1 bins
+    dw_b_tau: float = 3.0                       # B: soft threshold of |y - m0| / (max_j |m_j - m0| + 0.5 bin)
+    dw_b_bonus: float = 0.25                    # B's share of the gate (sources seldom see what pass A misses)
+    dw_logit: bool = True                       # + the log-ratio correction on the stage-1 logits
+    dw_gamma: float = 1.0                       # its initial weight gamma (learned, softplus)
+    dw_delta_max: float = 4.0                   # clamp of the log-ratio, nats
     # stages 2-4 (both branches): each transition starts from the previous one's final mono
     # (multi-scale local affine / ConvGRU result) lifted to its grid, as M2Depth reuses D^mono_K;
     # off: every stage re-samples the raw DA3 and re-aligns it (LAPE: RAC per level)
@@ -387,7 +402,10 @@ LEGACY_SECTIONS = {
 # Fields whose absence in a snapshot means "trained before this module existed".
 LEGACY_FIELDS = {("lape", "gru"): False, ("lape", "refine"): False, ("lape", "rac_edge_dilate"): True,
                  ("lape", "rac_vote_sigma"): 0.0,
-                 ("mvmono", "mono_agg"): "concat", ("mvmono", "set_dim"): 8}
+                 ("mvmono", "mono_agg"): "concat", ("mvmono", "set_dim"): 8,
+                 ("mvmono", "dw"): False, ("mvmono", "dw_tau_bins"): 2.0, ("mvmono", "dw_b_tau"): 3.0,
+                 ("mvmono", "dw_b_bonus"): 0.25, ("mvmono", "dw_logit"): True, ("mvmono", "dw_gamma"): 1.0,
+                 ("mvmono", "dw_delta_max"): 4.0}
 
 
 def fill_legacy_fields(snapshot: dict, verbose: bool = False) -> dict:
