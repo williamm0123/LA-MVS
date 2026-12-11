@@ -24,10 +24,17 @@
                     that is right exactly where the reference is wrong.
       4 align       the visible warp is fitted to the anchors on the reference grid (RANSAC +
                     Tukey, one affine for the image; align = region: per RAC model) -> z_src_j.
-    volume [B, C, D, h, w] on the stage-1 axis (u uniform in inverse depth, sigma in bins):
-      g_v = Phi((u_up - u_v) / s) - Phi((u_lo - u_v) / s)      v = ref, src_1 .. src_k   (Gaussian bin mass)
-      d_j = clip((u_src_j - u_ref) / du, +-C) / C             j = 1 .. k  (broadcast over D)
-      m_v = valid_v                                            (optional, broadcast over D)
+    volume on the stage-1 axis (u uniform in inverse depth, s = sigma_bins stage-1 bins), mono_agg:
+      deepsets (default): one element per view, [B, V, 4, D, h, w] (v = ref, src_1 .. src_k):
+        g_v   = Phi((u_up - u_v) / s) - Phi((u_lo - u_v) / s)  Gaussian bin mass, 0 where invalid
+        z_v   = clip((u_j - u_v) / s, +-C) / C                signed offset of hypothesis j, 0 where invalid
+        m_v   = valid_v                                        (broadcast over D)
+        ref_v = 1 for the reference, 0 for the sources        (broadcast over D)
+        -> MonoSetEncoder (in the network, trained): shared 3D conv phi per view, masked mean + max
+           over the views, + n_valid / V -> [B, 2F+1, D, h, w], concatenated with the cost volume.
+      concat (old): [B, C, D, h, w] in fixed view slots
+        g_v (as above), d_j = clip((u_src_j - u_ref) / du, +-C) / C (j = 1 .. k, broadcast over D),
+        m_v = valid_v (optional, broadcast over D)
 
 Everything except the confidence head is geometry without gradients (as RAC).
 
@@ -75,7 +82,9 @@ class MVMonoOutput:
     z: torch.Tensor               # [B,V,h,w] metric depth (1 where invalid)
     u: torch.Tensor               # [B,V,h,w] in u (0 where invalid)
     valid: torch.Tensor           # [B,V,h,w] bool
-    volume: torch.Tensor          # [B,C,D,h,w] decoder channels (float32, no grad)
+    # float32, no grad. Stage 1 with mono_agg = deepsets: per-view elements [B,V,4,D,h,w] for the
+    # network's MonoSetEncoder; otherwise the decoder channels [B,C,D,h,w]
+    volume: torch.Tensor
     # source diagnostics, [B,S] / [B,S,h,w]
     pre_ok: torch.Tensor
     post_ok: torch.Tensor
@@ -172,6 +181,42 @@ def gaussian_bin_mass(u_hyp: torch.Tensor, mu: torch.Tensor, sigma: float | torc
     return g.clamp_min(0.0) * valid.float().unsqueeze(2)
 
 
+# --------------------------------------------------------------------------- DeepSets aggregation
+ELEM_CHANNELS = 4          # per-view element of the deepsets volume: [g, z, m, is_ref]
+
+
+class MonoSetEncoder(nn.Module):
+    """DeepSets over the views: phi (two 3x3x3 conv3d, shared by every view) on each view's
+    element [g, z, m, is_ref], then masked mean and masked max over the views (invalid views are
+    left out of the set, not averaged in as zeros) and the fraction of valid views.
+
+    elems [B,V,E,D,h,w], valid [B,V,h,w] bool -> [B, 2*dim+1, D, h, w]. The output does not depend
+    on the order of the views (the reference is told apart by its is_ref channel) nor on their
+    number; a pixel no view covers gets mean = max = 0 and n_valid = 0."""
+
+    def __init__(self, in_channels: int = ELEM_CHANNELS, dim: int = 8) -> None:
+        super().__init__()
+        self.dim = int(dim)
+        self.phi = nn.Sequential(
+            nn.Conv3d(in_channels, self.dim, 3, padding=1), nn.ReLU(inplace=True),
+            nn.Conv3d(self.dim, self.dim, 3, padding=1), nn.ReLU(inplace=True))
+
+    @property
+    def out_channels(self) -> int:
+        return 2 * self.dim + 1
+
+    def forward(self, elems: torch.Tensor, valid: torch.Tensor) -> torch.Tensor:
+        B, V = elems.shape[:2]
+        f = self.phi(elems.flatten(0, 1)).unflatten(0, (B, V))           # [B,V,F,D,h,w]
+        w = valid.to(f.dtype)[:, :, None, None]                          # [B,V,1,1,h,w]
+        n = w.sum(1)                                                     # [B,1,1,h,w]
+        f_mean = (f * w).sum(1) / n.clamp_min(1.0)
+        f_max = torch.where(w > 0, f, torch.full_like(f, -1e4)).amax(1)
+        f_max = torch.where(n > 0, f_max, torch.zeros_like(f_max))
+        frac = (n / float(V)).expand(-1, 1, f.shape[3], -1, -1)
+        return torch.cat([f_mean, f_max, frac], dim=1)
+
+
 # --------------------------------------------------------------------------- module
 class MultiViewMono(nn.Module):
     def __init__(self, mcfg, lcfg, vcfg, num_groups: int, num_depths_stage1: int, stage: int = 1) -> None:
@@ -187,6 +232,10 @@ class MultiViewMono(nn.Module):
         self.num_src = int(vcfg.num_src)
         if str(vcfg.align) not in ("global", "region"):
             raise ValueError(f"mvmono.align must be global / region, got {vcfg.align!r}")
+        if str(vcfg.mono_agg) not in ("deepsets", "concat"):
+            raise ValueError(f"mvmono.mono_agg must be deepsets / concat, got {vcfg.mono_agg!r}")
+        # the stage-2 volume (branch lape_s2) keeps its fixed channels
+        self.deepsets = self.stage == 1 and str(vcfg.mono_agg) == "deepsets"
         self.evidence = MVSEvidenceEncoder(num_groups, dim=mcfg.evidence_dim, hidden=mcfg.evidence_hidden)
         self.conf = MVSConfidenceHead(mcfg.evidence_dim, hidden=mcfg.conf_hidden)
         self.rac = RACAligner(tau=mcfg.global_ransac_tau, min_eff=mcfg.global_min_eff,
@@ -195,9 +244,12 @@ class MultiViewMono(nn.Module):
 
     @property
     def num_channels(self) -> int:
+        """Channels this module adds to the decoder input (deepsets: after MonoSetEncoder)."""
         V = 1 + self.num_src
         if self.stage == 2:                     # g_glob, g_carry, diffs, validity (+ carried)
             return 2 + self.num_src + ((V + 1) if self.vcfg.valid_channels else 0)
+        if self.deepsets:                       # masked mean + max of phi, n_valid / V
+            return 2 * int(self.vcfg.set_dim) + 1
         return V + self.num_src + (V if self.vcfg.valid_channels else 0)
 
     @property
@@ -418,7 +470,15 @@ class MultiViewMono(nn.Module):
         dg = self.du_global
         S = u.shape[1] - 1
         D = u_hyp.shape[1]
-        g = gaussian_bin_mass(u_hyp, u, float(vc.sigma_bins) * dg, valid)
+        s = float(vc.sigma_bins) * dg
+        g = gaussian_bin_mass(u_hyp, u, s, valid)
+        if self.deepsets:                        # [B,V,4,D,h,w]: g, z, m, is_ref per view
+            C = float(vc.diff_clip_bins)
+            m = valid.float().unsqueeze(2).expand_as(g)
+            z = ((u_hyp.unsqueeze(1) - u.unsqueeze(2)) / s).clamp(-C, C) / C * m
+            is_ref = torch.zeros_like(g)
+            is_ref[:, 0] = 1.0
+            return torch.stack([g, z, m, is_ref], dim=2)
         chans = [g]
         if S > 0:
             C = float(vc.diff_clip_bins)

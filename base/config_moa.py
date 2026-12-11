@@ -217,9 +217,12 @@ class MVMonoConfig:
     (MVS confidence head + RAC, as LAPE level 0) -> the reference DA3 aligned by one global
     affine (``align``); each source DA3 is pre-aligned with the anchors projected into it,
     splatted (z-buffer) onto the reference stage-1 grid, visibility-filtered and re-aligned
-    (one affine) to the anchors on the reference grid. Three Gaussians (one per aligned view) + the two source-minus-reference
-    differences (+ per-view validity) are concatenated with the stage-1 cost volume and
-    regularised by a new 3D UNet -> stage 1.
+    (one affine) to the anchors on the reference grid. ``mono_agg = deepsets`` (default): every
+    view gives an element [Gaussian, signed offset of each hypothesis, validity, is_ref], a shared
+    3D conv runs on each, masked mean / max over the views (+ n_valid / V) are concatenated with
+    the stage-1 cost volume; ``concat`` (old): three Gaussians + the two source-minus-reference
+    differences (+ per-view validity) in fixed view slots. Either is regularised by a new 3D
+    UNet -> stage 1.
     ``branch`` (stages 2-4): ``lape`` = the LAPE transitions exactly as before (levels 1-3,
     normal evidence, prior adapter, gamma fusion, refine); ``gru`` = no LAPE at all, a ConvGRU
     per transition (M2Depth's MVS-guided alignment, conditioned on G^mvs = [CV, PV, |d2 PV|])
@@ -242,9 +245,13 @@ class MVMonoConfig:
                                                 # region: ref by RAC region models, sources per model
                                                 # (piecewise: breaks the depth at region borders)
     # mono volume
+    mono_agg: str = "deepsets"                  # deepsets: shared 3D conv per view + masked mean/max
+                                                # over the views; concat: fixed view slots (old runs)
+    set_dim: int = 8                            # deepsets: channels of the shared per-view 3D conv
     sigma_bins: float = 1.0                     # Gaussian std, stage-1 bins
-    diff_clip_bins: float = 8.0                 # source - reference difference, clipped, stage-1 bins
-    valid_channels: bool = True                 # + one validity channel per view
+    diff_clip_bins: float = 8.0                 # concat: source - reference difference, clipped, stage-1
+                                                # bins; deepsets: hypothesis offset clipped at this many sigma
+    valid_channels: bool = True                 # concat: + one validity channel per view
     # stages 2-4 (both branches): each transition starts from the previous one's final mono
     # (multi-scale local affine / ConvGRU result) lifted to its grid, as M2Depth reuses D^mono_K;
     # off: every stage re-samples the raw DA3 and re-aligns it (LAPE: RAC per level)
@@ -379,7 +386,20 @@ LEGACY_SECTIONS = {
 }
 # Fields whose absence in a snapshot means "trained before this module existed".
 LEGACY_FIELDS = {("lape", "gru"): False, ("lape", "refine"): False, ("lape", "rac_edge_dilate"): True,
-                 ("lape", "rac_vote_sigma"): 0.0}
+                 ("lape", "rac_vote_sigma"): 0.0,
+                 ("mvmono", "mono_agg"): "concat", ("mvmono", "set_dim"): 8}
+
+
+def fill_legacy_fields(snapshot: dict, verbose: bool = False) -> dict:
+    """A copy of an arch snapshot with the LEGACY_FIELDS a checkpoint predates filled in with what
+    it was trained with (for rebuilding it, and for comparing it to today's config on resume)."""
+    snapshot = {k: (dict(v) if isinstance(v, dict) else v) for k, v in snapshot.items()}
+    for (sec, fname), val in LEGACY_FIELDS.items():
+        if sec in snapshot and fname not in snapshot[sec]:
+            snapshot[sec][fname] = val
+            if verbose:
+                print(f"[config] 快照没有 {sec}.{fname} (旧 checkpoint): 按 {val!r} 重建")
+    return snapshot
 
 
 def _to_plain(v):
@@ -430,12 +450,8 @@ def apply_arch_snapshot(cfg: MoAMVSConfig, snapshot: dict) -> MoAMVSConfig:
     was never trained with.
     """
     hints = typing.get_type_hints(MoAMVSConfig)
-    snapshot = {k: (dict(v) if isinstance(v, dict) else v) for k, v in snapshot.items()}
-    for (sec, fname), val in LEGACY_FIELDS.items():
-        if sec in snapshot and fname not in snapshot[sec]:
-            snapshot[sec][fname] = val
-            print(f"[config] 快照没有 {sec}.{fname} (旧 checkpoint): 按 {val!r} 重建")
-    upd = {name: _from_dict(hints[name], snapshot[name]) for name in ARCH_SECTIONS if name in snapshot}
+    snapshot = fill_legacy_fields(snapshot, verbose=True)
+    upd ={name: _from_dict(hints[name], snapshot[name]) for name in ARCH_SECTIONS if name in snapshot}
     legacy = {name: LEGACY_SECTIONS[name] for name in LEGACY_SECTIONS if name not in snapshot}
     meaning = {"feat": "feat.backbone=dinov3 + 离线 DA3 缓存", "lape": "lape.enabled=False",
                "mvmono": "mvmono.enabled=False (单视角单目)"}

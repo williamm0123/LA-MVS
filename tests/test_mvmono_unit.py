@@ -158,7 +158,7 @@ def test_global_alignment_is_one_affine_per_view():
 
 
 def test_volume_channels_and_gaussian_mass():
-    cfg = _cfg(num_src=1)
+    cfg = _cfg(num_src=1, mono_agg="concat")
     geo, _, mv, u_hyp = _geometry(cfg)
     vol = geo["volume"]
     D = u_hyp.shape[1]
@@ -174,6 +174,66 @@ def test_volume_channels_and_gaussian_mass():
     both = v[:, 0] & v[:, 1]
     assert float(d[:, 0][~both].abs().max()) == 0.0
     assert torch.equal(vol[:, 3:5, 0] > 0.5, v)
+
+
+def test_deepsets_elements():
+    """Default mono_agg = deepsets: one element [g, z, m, is_ref] per view, [B, V, 4, D, h, w]."""
+    cfg = _cfg(num_src=1)
+    assert cfg.mvmono.mono_agg == "deepsets"
+    geo, _, mv, u_hyp = _geometry(cfg)
+    el, v, u = geo["volume"], geo["valid"], geo["u"]
+    D = u_hyp.shape[1]
+    assert mv.deepsets and el.shape == (1, 2, 4, D) + tuple(v.shape[-2:])
+    assert mv.num_channels == 2 * cfg.mvmono.set_dim + 1
+    g, z, m, ref = el.unbind(2)
+    mass = g.sum(2)
+    assert float((mass[v] - 1.0).abs().max()) < 1e-3 and float(mass[~v].abs().max()) == 0.0
+    assert torch.equal(m[:, :, 0] > 0.5, v) and torch.equal(m, m[:, :, :1].expand_as(m))
+    assert float(ref[:, 0].min()) == 1.0 and float(ref[:, 1].abs().max()) == 0.0
+    # z = signed offset of each hypothesis from the view's mono, in sigma, clipped and scaled to [-1, 1]
+    s = cfg.mvmono.sigma_bins * mv.du_global
+    C = cfg.mvmono.diff_clip_bins
+    raw = (u_hyp.unsqueeze(1) - u.unsqueeze(2)) / s
+    vv = v.unsqueeze(2).expand_as(z)
+    inner = vv & (raw.abs() < C)
+    assert float((z[inner] - raw[inner] / C).abs().max()) < 1e-5
+    assert float((z[vv & (raw.abs() >= C)].abs() - 1.0).abs().max()) < 1e-6
+    assert float(z[~vv].abs().max()) == 0.0
+    # inside the axis, the Gaussian peaks at the hypothesis nearest the mono (|offset| <= half a bin)
+    k = g.argmax(2, keepdim=True)
+    on_axis = (v & (u >= 0.0) & (u <= 1.0)).unsqueeze(2)
+    assert bool(on_axis.any())
+    assert float(z.gather(2, k)[on_axis].abs().max()) <= 0.5 / cfg.mvmono.sigma_bins / C + 1e-5
+
+
+def test_mono_set_encoder_order_free_and_masked():
+    from models.moa.mv_mono import ELEM_CHANNELS, MonoSetEncoder
+    torch.manual_seed(0)
+    enc = MonoSetEncoder(ELEM_CHANNELS, dim=6)
+    B, V, D, h, w = 2, 3, 7, 5, 6
+    x = torch.randn(B, V, ELEM_CHANNELS, D, h, w)
+    valid = torch.rand(B, V, h, w) > 0.3
+    valid[:, :, 0, 0] = False                                       # a pixel no view covers
+    out = enc(x, valid)
+    assert out.shape == (B, enc.out_channels, D, h, w) and enc.out_channels == 13
+    # same set in another order -> same output
+    p = torch.tensor([2, 0, 1])
+    assert torch.allclose(enc(x[:, p], valid[:, p]), out, atol=1e-6)
+    # a view invalid everywhere is out of the set: its content does not matter, and mean / max
+    # equal those of the set without it (n_valid / V still counts the configured views)
+    v1 = valid.clone()
+    v1[:, 1] = False
+    x2 = x.clone()
+    x2[:, 1] = 123.0
+    o1 = enc(x, v1)
+    assert torch.equal(enc(x2, v1), o1)
+    keep = torch.tensor([0, 2])
+    assert torch.allclose(enc(x[:, keep], v1[:, keep])[:, :12], o1[:, :12], atol=1e-6)
+    # empty pixel: mean = max = 0, n_valid = 0; elsewhere n_valid = count / V
+    assert float(out[:, :, :, 0, 0].abs().max()) == 0.0
+    assert torch.allclose(out[:, -1, 0], valid.float().sum(1) / V)
+    out.sum().backward()
+    assert enc.phi[0].weight.grad is not None and float(enc.phi[0].weight.grad.abs().sum()) > 0
 
 
 def _net(branch: str, **mv):
@@ -207,7 +267,24 @@ def test_network_mvmono_lape_forward_backward():
     loss.backward()
     assert net.mono_decoder.unet.input.conv.weight.grad is not None
     assert net.mv.conf.net[0].weight.grad is not None
+    g = net.mono_set.phi[0].weight.grad                                    # deepsets phi is trained
+    assert g is not None and float(g.abs().sum()) > 0
     assert all(p.grad is None for p in net.da3_sva.da3.parameters())
+
+
+def test_mono_set_in_backbone_group_and_concat_still_builds():
+    cfg, net = _net("lape")
+    assert net.mono_set is not None
+    assert net.mono_decoder.unet.input.conv.weight.shape[1] == cfg.cascade.num_groups + 1 + 2 * cfg.mvmono.set_dim + 1
+    prior_ids = {id(p) for m in net.prior_modules() for p in m.parameters()}
+    assert not any(id(p) in prior_ids for p in net.mono_set.parameters())
+    cfg_c, net_c = _net("lape", mono_agg="concat")
+    assert net_c.mono_set is None
+    assert net_c.mono_decoder.unet.input.conv.weight.shape[1] == cfg_c.cascade.num_groups + 1 + 3 + 2 + 3
+    net_c.eval()
+    with torch.no_grad():
+        out = net_c(_gt_batch())
+    assert torch.isfinite(out["stage1"]["depth"]).all() and out["mvmono"].volume.dim() == 5
 
 
 def test_network_mvmono_gru_forward_backward():
@@ -406,6 +483,19 @@ def test_snapshot_without_mvmono_rebuilds_single_view():
     assert not cfg.mvmono.enabled
 
 
+def test_snapshot_before_deepsets_rebuilds_concat():
+    """A run trained before mvmono.mono_agg existed was concat: rebuilt and resumed as such."""
+    from base.config_moa import fill_legacy_fields
+    snap = arch_snapshot(_cfg(branch="lape"))
+    assert snap["mvmono"]["mono_agg"] == "deepsets"
+    for k in ("mono_agg", "set_dim"):
+        snap["mvmono"].pop(k)
+    assert apply_arch_snapshot(build_moa_config("local"), snap).mvmono.mono_agg == "concat"
+    # resume check (train_moa): the old run equals today's config only with --mv-agg concat
+    assert fill_legacy_fields(snap) == arch_snapshot(_cfg(branch="lape", mono_agg="concat"))
+    assert fill_legacy_fields(snap) != arch_snapshot(_cfg(branch="lape"))
+
+
 def test_cli_selects_the_branch():
     import train_moa
     for br in ("lape", "gru", "lape_s2"):
@@ -413,6 +503,9 @@ def test_cli_selects_the_branch():
         cfg = train_moa.build_config(args)
         assert cfg.mvmono.enabled and cfg.mvmono.branch == br and cfg.mvmono.num_src == 2
         assert cfg.lape.enabled == (br != "gru") and cfg.lape.refine      # the GRU branch has no LAPE
+        assert cfg.mvmono.mono_agg == "deepsets"
+    args = train_moa.parse_args(["--profile", "local", "--num-views", "5", "--mv-mono", "gru", "--mv-agg", "concat"])
+    assert train_moa.build_config(args).mvmono.mono_agg == "concat"
     cfg = train_moa.build_config(train_moa.parse_args(["--profile", "local"]))
     assert not cfg.mvmono.enabled
 

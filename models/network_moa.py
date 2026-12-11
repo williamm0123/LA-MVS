@@ -26,8 +26,11 @@
     Multi-view mono (cfg.mvmono.enabled, models/moa/mv_mono.py): DA3's head also runs on the
     top-k source views. Stage 1 pass A -> anchors (confidence head + RAC) -> reference DA3
     aligned by one global affine (RAC picks the anchors), each source DA3 warped to the
-    reference (z-buffer), visibility-filtered and aligned (one affine) to the anchors -> 3 Gaussians + 2 source-reference differences (+ validity)
-    concatenated with the stage-1 cost volume -> a new 3D UNet -> stage 1. Then:
+    reference (z-buffer), visibility-filtered and aligned (one affine) to the anchors -> per view
+    [Gaussian, hypothesis offset, validity, is_ref] -> shared 3D conv + masked mean / max over the
+    views (mvmono.mono_agg = deepsets, MonoSetEncoder; concat = the old fixed slots: 3 Gaussians
+    + 2 source-reference differences + validity) concatenated with the stage-1 cost volume -> a
+    new 3D UNet -> stage 1. Then:
       mvmono.branch = lape: LAPE levels 1..3 for stages 2..4 exactly as above (+ refine);
       mvmono.branch = gru:  no LAPE; a ConvGRU per transition (models/moa/mono_gru.py, M2Depth's
                             MVS-GA: G^mvs = [CV, PV, |d2 PV|] + MVS depth/confidence + D^mono_k)
@@ -135,10 +138,13 @@ class MoAMVSNet(nn.Module):
         self.moa = None
         self.refiner = None
         self.mv = self.mono_decoder = self.mono_gru = None
-        self.mv2 = self.mono_decoder2 = None
+        self.mv2 = self.mono_decoder2 = self.mono_set = None
         if self.mv_on:
-            from models.moa.mv_mono import MultiViewMono
+            from models.moa.mv_mono import ELEM_CHANNELS, MonoSetEncoder, MultiViewMono
             self.mv = MultiViewMono(self.cfg.moa, self.cfg.lape, mvc, cc.num_groups, cc.num_depths[0])
+            if self.mv.deepsets:
+                # trained with the stage-1 mono UNet (backbone group), not a prior module
+                self.mono_set = MonoSetEncoder(ELEM_CHANNELS, mvc.set_dim)
             self.mono_decoder = DepthDecoder(in_channels=cc.num_groups + 1 + self.mv.num_channels,
                                              base=cc.unet_base_channels, depth=cc.unet_depth,
                                              mode_window=cc.mode_windows[0], head_mode="expect")
@@ -405,7 +411,8 @@ class MoAMVSNet(nn.Module):
                           src_depth=mono["src_depth"], src_valid=mono["src_valid"], z_mvs=s1a["depth"].detach(),
                           prob=s1a["prob"].detach(), u_hyp=u1, cvo=cvo1, K=K, E=E, vmin=vmin, vmax=vmax,
                           stride=self.strides[0])
-            x_in = torch.cat([cvo1.decoder_input(), mvo.volume.to(cvo1.cv.dtype)], dim=1)
+            mono_in = mvo.volume if self.mono_set is None else self.mono_set(mvo.volume, mvo.valid)
+            x_in = torch.cat([cvo1.decoder_input(), mono_in.to(cvo1.cv.dtype)], dim=1)
             prev = self._decode(0, x_in, hyp1, u1, cvo1, decoder=self.mono_decoder)
             if self.lape_on:
                 prev["vM"] = self._reliability(prev, cvo1)

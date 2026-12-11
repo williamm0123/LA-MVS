@@ -37,7 +37,7 @@ import torch.distributed as dist
 from torch.nn.parallel import DistributedDataParallel as DDP
 from torch.utils.data import DataLoader
 
-from base.config_moa import MoAMVSConfig, arch_snapshot, build_moa_config, config_snapshot
+from base.config_moa import MoAMVSConfig, arch_snapshot, build_moa_config, config_snapshot, fill_legacy_fields
 from data.augment import PhotometricAug
 from data.dtu_moa import MoADTUDataset
 from losses.moa_loss import MoALoss
@@ -314,12 +314,16 @@ def build_parser() -> argparse.ArgumentParser:
                         "fusion; off = the MoA cascade (prior only sets the window centres)")
     p.add_argument("--mv-mono", choices=["off", "lape", "gru", "lape_s2"], default=None,
                    help="multi-view mono prior at stage 1 (ref + top-k source DA3 warped to the reference, "
-                        "aligned to the RAC anchors, Gaussians + differences -> new stage-1 3D UNet), then "
+                        "aligned to the RAC anchors, per-view mono volumes (--mv-agg) -> new stage-1 3D UNet), then "
                         "lape = LAPE stages 2-4 as before, gru = ConvGRU alignment instead of LAPE, "
                         "lape_s2 = lape + a two-pass stage 2 (global mono re-fitted to stage-2 pass A, "
                         "learned low weight). "
                         "Default off (base/config_moa.MVMonoConfig)")
     p.add_argument("--mv-num-src", type=int, default=None, help="source views warped (default 2 = top-2)")
+    p.add_argument("--mv-agg", choices=["deepsets", "concat"], default=None,
+                   help="how the views' monocular volumes enter the stage-1 UNet: deepsets (default) = "
+                        "shared 3D conv per view + masked mean/max over the views; concat = the old "
+                        "fixed view slots")
     p.add_argument("--mv-gru-iters", default=None, metavar="T2,T3,T4",
                    help="GRU branch: iterations of the transitions -> stage 2/3/4 (default 4,3,2)")
     p.add_argument("--refine", choices=["on", "off"], default=None,
@@ -391,6 +395,8 @@ def build_config(args) -> MoAMVSConfig:
             mv_upd["branch"] = args.mv_mono
     if getattr(args, "mv_num_src", None) is not None:
         mv_upd["num_src"] = int(args.mv_num_src)
+    if getattr(args, "mv_agg", None) is not None:
+        mv_upd["mono_agg"] = args.mv_agg
     if getattr(args, "mv_gru_iters", None):
         it = tuple(int(x) for x in args.mv_gru_iters.split(","))
         if len(it) != 3:
@@ -727,7 +733,8 @@ def _run(args, config_fn=build_config, datasets_fn=build_datasets) -> None:
         ckpt_path = Path(args.resume)
     if ckpt_path is not None:
         ck = load_checkpoint(ckpt_path, map_location="cpu")
-        saved_arch = ck.get("arch") or {}
+        # fields the checkpoint predates count as what it was trained with (LEGACY_FIELDS)
+        saved_arch = fill_legacy_fields(ck.get("arch") or {})
         cur_arch = arch_snapshot(cfg)
         if saved_arch != cur_arch:
             diff = [f"  {sec}.{k}: {saved_arch.get(sec, {}).get(k)!r} -> {v!r}"
