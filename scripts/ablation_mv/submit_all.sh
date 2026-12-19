@@ -1,28 +1,42 @@
-#!/bin/bash
+#!/bin/bash -l
+#SBATCH --job-name=ablmv_submit
+#SBATCH --partition=gpu-a100
+#SBATCH --nodes=1
+#SBATCH --ntasks=1
+#SBATCH --gres=gpu:1
+#SBATCH --cpus-per-task=4
+#SBATCH --mem=32G
+#SBATCH --qos=long
+#SBATCH --time=00:30:00
+#SBATCH --output=logs/%x_%j.out
 # =============================================================================
-# lape_s2 消融的投递器: 每个预设一个 sbatch 作业 (各占一张 A100-80GB), 训完各自自动投 DTU 测试。
-# 在登录节点直接 bash (不要 sbatch)。预设表: python3 ablation_mv.py --list
+# lape_s2 消融的投递器: 每个预设一个 sbatch 训练作业 (各占一张 A100-80GB), 训完各自自动投 DTU 测试。
+# 本身是一个几分钟的 sbatch 作业: 复用核对要 import torch 读 checkpoint, 登录节点没有 CUDA 库做不了,
+# 所以核对和投子作业都在计算节点上做 (子作业照常从这里 sbatch 出去)。输出: logs/ablmv_submit_<jobid>.out
+# 预设表: python3 ablation_mv.py --list
 #
-# ---- 按阶段投 (先 DRY=1 看命令, 确认后去掉 DRY=1 再跑一遍) -----------------------------------------
+# ---- 按阶段投 (在仓库根目录 sbatch; 先 DRY=1 看日志里的命令, 确认后去掉 DRY=1 再投一次) ----------
 #   cd ~/project/lapemvs && git checkout dev && git pull && mkdir -p logs
-#   conda activate uprmvs                                     # 用 REUSE 时需要 (要读 checkpoint; 别的解释器: REUSE_PY=...)
 #
 #   # P1: tier 1 (NOMV NOSRC NOS2 NOS2NC NOGRU NOREF A0, 10 epoch) + FULL 种子 #2 #3; 已训完的等价 run 直接复用
-#   DRY=1 SEEDS=1 REUSE="FULL=MVMDS_LAPE_S2_DTU_E10 NOS2=MVMDS_LAPE_DTU_E10 A0=ABL_A0_E10" bash scripts/ablation_mv/submit_all.sh
+#   DRY=1 SEEDS=1 REUSE="FULL=MVMDS_LAPE_S2_DTU_E10 NOS2=MVMDS_LAPE_DTU_E10 A0=ABL_A0_E10" sbatch scripts/ablation_mv/submit_all.sh
 #   # P2 (tier 1 出结果后): tier 2 (REGION NOVIS CONCAT SRC1 SRC4 GRUDS, 10 epoch)
-#   DRY=1 TIERS=2 REUSE="GRUDS=MVMDS_GRU_DTU_E10" bash scripts/ablation_mv/submit_all.sh
+#   DRY=1 TIERS=2 REUSE="GRUDS=MVMDS_GRU_DTU_E10" sbatch scripts/ablation_mv/submit_all.sh
 #   # P3: tier 3/4 (stage 3-4 的 LAPE 证据 + σ 敏感性, 5 epoch) + 同配方对照 ABLMV_FULL_E5
-#   DRY=1 TIERS="3 4" bash scripts/ablation_mv/submit_all.sh
+#   DRY=1 TIERS="3 4" sbatch scripts/ablation_mv/submit_all.sh
 #   # FULL 种子 #1 续训到 E10 后补它的测试 (只处理复用, 不投训练)
-#   TRAIN=0 REUSE="FULL=MVMDS_LAPE_S2_DTU_E10" bash scripts/ablation_mv/submit_all.sh
+#   TRAIN=0 REUSE="FULL=MVMDS_LAPE_S2_DTU_E10" sbatch scripts/ablation_mv/submit_all.sh
 #
+#   看结果: cat logs/ablmv_submit_<jobid>.out    (sbatch 默认把当前环境变量 DRY/SEEDS/REUSE/... 带进作业)
+#   不带 REUSE 时也可以在登录节点直接 bash 本脚本 (不需要 torch), DRY=1 立即出结果。
+
 # ---- 选项 ---------------------------------------------------------------------------------------------
 #   TIERS="1"     投哪些 tier (默认 1)。训练长度按 tier: 1-2 = 10 epoch, 3-4 = 5 epoch (各自余弦退火);
 #                 投了 5 epoch 的行就自动加一份 FULL 的 5 epoch 对照 ABLMV_FULL_E5。
 #   EXPS="A B"    只投这些预设 (覆盖 TIERS)。   SKIP="A B"  跳过 (可写 FULL_E5)。
 #   EPOCHS=10     强制训练长度 (例如显卡够时 tier 3 也训满 10 epoch, 对照就是 FULL E10)。
 #   SEEDS=1       另投 FULL 的种子 #2 #3 (ABLMV_FULL_E10_S2/_S3), 估计种子噪声。
-#   REUSE="ID=run ..."  先核对 log/experiments/<run> 能否顶替预设 ID (scripts/ablation_mv/reuse.py:
+#   REUSE="ID=run ..."  (只在 sbatch 作业里) 先核对 log/experiments/<run> 能否顶替预设 ID (scripts/ablation_mv/reuse.py:
 #                 结构快照、训练配置、单卡、训满 10 epoch 都一致):
 #                   可复用 -> 软链接 log/experiments/ABLMV_<ID>_E10 -> <run>, 只投测试作业, 不训练;
 #                   未训完 -> 跳过 (不另起重复训练), 训完后用 TRAIN=0 REUSE=... 再跑一次补测试;
@@ -30,7 +44,8 @@
 #   TRAIN=0       不投训练作业 (只处理 REUSE)。
 #   AVG=1         测试时另融一份多视角平均的参考 (ply_avg)。
 #   FORCE=1       已有 run 目录 / 队列里已有同名作业的行也照投 (train_umhpc.sh 会把旧目录归档后重训)。
-#   DRY=1         只打印, 不 sbatch、不建链接。
+#   DRY=1         只打印 (到作业日志), 不 sbatch 子作业、不建链接。
+#   REUSE_PY=...  复用核对用的解释器 (默认作业里 conda 环境的 python)。
 #
 # ---- 口径 (与 FULL = MVMDS_LAPE_S2_DTU_E10 完全相同) -----------------------------------------------
 #   训练: DA3 在线特征, 单卡 batch 2, lr 3e-4, warmup 1000, warp 128x4, 5 视角, multi-scale, bf16,
@@ -40,8 +55,26 @@
 #   汇总: python3 scripts/ablation/collect.py --suite mv   (-> log/ablation_mv/summary.{md,csv})
 # =============================================================================
 set -euo pipefail
-cd "$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+# sbatch 会把脚本拷到 slurm 的目录里执行, 仓库根目录要用提交目录
+PROJECT_DIR=${PROJECT_DIR:-${SLURM_SUBMIT_DIR:-$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)}}
+if [[ ! -f "$PROJECT_DIR/ablation_mv.py" ]]; then
+    echo "PROJECT_DIR=$PROJECT_DIR 不是仓库根目录 (没有 ablation_mv.py); 请在仓库根目录 sbatch / bash 本脚本" >&2
+    exit 2
+fi
+cd "$PROJECT_DIR"
 mkdir -p logs
+if [[ -n "${SLURM_JOB_ID:-}" ]]; then      # 作业里: 与训练作业相同的环境
+    set +eu
+    source ~/.bashrc >/dev/null 2>&1
+    conda activate uprmvs 2>/dev/null || { eval "$(conda shell.bash hook 2>/dev/null)"; conda activate uprmvs; }
+    set -eu
+    [[ "${CONDA_PREFIX:-}" == */uprmvs ]] || { echo "作业里激活不了 conda 环境 uprmvs (CONDA_PREFIX=${CONDA_PREFIX:-})" >&2; exit 2; }
+    echo "=== ablmv_submit job=$SLURM_JOB_ID host=$(hostname) git=$(git rev-parse --short HEAD 2>/dev/null || echo unknown) ==="
+elif [[ -n "${REUSE:-}" ]]; then
+    echo "REUSE 要在计算节点上读 checkpoint, 登录节点不做; 把命令里的 bash 换成 sbatch:" >&2
+    echo "  ... REUSE=\"$REUSE\" sbatch scripts/ablation_mv/submit_all.sh" >&2
+    exit 2
+fi
 
 TIERS=${TIERS:-"1"}
 SEEDS=${SEEDS:-0}
