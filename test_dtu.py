@@ -75,6 +75,10 @@ def parse_args(argv=None) -> tuple[argparse.Namespace, list[str]]:
     p.add_argument("--conf", type=float, default=None, help="光度门槛, 默认 dynamic 0.55 / fixed 0.6")
     p.add_argument("--conf-key", choices=["auto", "conf_last", "conf", "conf_refine"], default="auto",
                    help="auto: 有 conf_last 用它, 否则退回四级连乘 conf")
+    p.add_argument("--conf-keep-ref", type=float, default=DYNAMIC["conf_keep_ref"],
+                   help="dynamic: 置信度高于它的像素直接用参考深度, 其余与一致源视图回投影深度平均。"
+                        "默认 0.75 = MonoMVSNet 原值; -1 = 从不平均 (conf_last 很少 >0.75 时平均会把各视角共有的"
+                        "亚毫米偏差留成薄壳, comp 变差, 见 scripts/diag/coverage_*.py)")
     p.add_argument("--workers", type=int, default=4, help="并行融合的 scan 数")
     p.add_argument("--save-masks", action="store_true", help="写 <out>/mask/<scan>/<ref>_{photo,geo,final}.png")
     p.add_argument("--skip-existing", action=argparse.BooleanOptionalAction, default=True,
@@ -155,7 +159,7 @@ def write_ply(path: Path, xyz: np.ndarray, rgb: np.ndarray) -> None:
 
 
 def fuse_scan(scan_dir: Path, ply_path: Path, mask_dir: Path | None, mode: str,
-              conf_thr: float, conf_key: str) -> dict:
+              conf_thr: float, conf_key: str, conf_keep_ref: float = DYNAMIC["conf_keep_ref"]) -> dict:
     t0 = time.time()
     views = {int(f.stem): load_view(f) for f in sorted(scan_dir.glob("*.npz"))}
     if not views:
@@ -190,7 +194,7 @@ def fuse_scan(scan_dir: Path, ply_path: Path, mask_dir: Path | None, mode: str,
                     s += m
             depth = (depth_sum + ref["depth"]) / (geo_sum + 1)
             if mode == "dynamic":
-                keep_ref = conf > DYNAMIC["conf_keep_ref"]
+                keep_ref = conf > conf_keep_ref
                 depth[keep_ref] = ref["depth"][keep_ref]
                 # 原实现的 geo_mask_sum >= dy_range(=11) 在只有 10 个源视图时恒假, 照抄
                 geo = geo_sum >= DYNAMIC["levels"] + 1
@@ -245,7 +249,7 @@ def fuse(args) -> None:
             skipped.append(d.name)
             continue
         mask_dir = Path(args.out) / "mask" / d.name if args.save_masks else None
-        jobs.append((d, ply, mask_dir, args.filter, args.conf, args.conf_key))
+        jobs.append((d, ply, mask_dir, args.filter, args.conf, args.conf_key, args.conf_keep_ref))
     print(f"[fuse] {len(jobs)} 个 scan, filter={args.filter} conf>{args.conf} conf_key={args.conf_key} "
           f"-> {ply_dir}", flush=True)
 
@@ -270,6 +274,7 @@ def fuse(args) -> None:
         "timestamp": datetime.datetime.now().astimezone().isoformat(),
         "depth_cache": str(Path(args.out).resolve()),
         "fusion": {"method": "monomvsnet_" + args.filter, "conf": args.conf, "conf_key": sorted(keys),
+                   "conf_keep_ref": args.conf_keep_ref,
                    "params": DYNAMIC if args.filter == "dynamic" else FIXED},
         "scans": results,
         "skipped_existing_scans": skipped,

@@ -346,6 +346,8 @@ def main(argv=None) -> None:
         if (i + 1) % 20 == 0 or i + 1 == len(todo_indices):
             print(f"[test] 新推理 {i + 1}/{len(todo_indices)}，"
                   f"总进度 {selected_idx + 1}/{selected_views} ({scan} ref {ref_view})", flush=True)
+        # 下一张 forward 前释放这一张的输出 (~2 GB); 否则 lape_s2 在 16 GB 卡上峰值会溢出
+        del out, pred, conf, m, batch
 
     n = max(len(todo_indices), 1)
     summary = {"overall": meter.overall(), "per_scan": meter.per_scan(),

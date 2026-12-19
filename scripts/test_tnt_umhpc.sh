@@ -119,3 +119,17 @@ args=(--phase "$PHASE" --tt-root "$TNT_ROOT" --out "$OUT" --ply-dir "$PLY_DIR"
 python test_tt_moa.py "${args[@]}"
 echo "=== done -> $PLY_DIR ==="
 ls -la "$PLY_DIR"
+
+# ---- 3. offline F-score on the training split (GT_ROOT = toolbox evaluation data) ----
+#   SCENES="training/Barn training/Ignatius ..." GT_ROOT=/path/tnt_eval_gt sbatch scripts/test_tnt_umhpc.sh
+GT_ROOT=${GT_ROOT:-}
+if [[ -n "$GT_ROOT" ]]; then
+    TRAIN_SCENES=()
+    for s in $SCENES; do [[ $s == training/* ]] && TRAIN_SCENES+=("${s#training/}"); done
+    if (( ${#TRAIN_SCENES[@]} )); then
+        python scripts/eval_tnt_training.py --gt-root "$GT_ROOT" --tt-root "$TNT_ROOT" \
+            --ply-dir "$PLY_DIR" --scenes "${TRAIN_SCENES[@]}" --workers "${EVAL_WORKERS:-2}"
+    else
+        echo "GT_ROOT 已设置但 SCENES 里没有 training/<Scene>, 跳过离线评测"
+    fi
+fi
