@@ -5,7 +5,7 @@
 #
 # ---- 按阶段投 (先 DRY=1 看命令, 确认后去掉 DRY=1 再跑一遍) -----------------------------------------
 #   cd ~/project/lapemvs && git checkout dev && git pull && mkdir -p logs
-#   conda activate uprmvs                                     # 用 REUSE 时需要 (要读 checkpoint)
+#   conda activate uprmvs                                     # 用 REUSE 时需要 (要读 checkpoint; 别的解释器: REUSE_PY=...)
 #
 #   # P1: tier 1 (NOMV NOSRC NOS2 NOS2NC NOGRU NOREF A0, 10 epoch) + FULL 种子 #2 #3; 已训完的等价 run 直接复用
 #   DRY=1 SEEDS=1 REUSE="FULL=MVMDS_LAPE_S2_DTU_E10 NOS2=MVMDS_LAPE_DTU_E10 A0=ABL_A0_E10" bash scripts/ablation_mv/submit_all.sh
@@ -110,8 +110,17 @@ submit_test() {   # $1 = run name under log/experiments (ABLMV_<ID>_E<ep>)
 
 # ---- 1. 复用已有 run
 if [[ -n "$REUSE" ]]; then
-    python -c 'import torch' 2>/dev/null || { echo "REUSE 要读 checkpoint: 先 conda activate uprmvs" >&2; exit 2; }
-    export PYTHONPATH="$PWD:$PWD/models:$PWD/models/Depth-Anything-3/src${PYTHONPATH:+:$PYTHONPATH}"
+    # 与训练作业 (train_umhpc.sh) 相同的 Python 环境: 不读 ~/.local 里的包, 同一个 PYTHONPATH
+    export PYTHONNOUSERSITE=1
+    export PYTHONPATH="$PWD:$PWD/models:$PWD/models/Depth-Anything-3/src"
+    PY=${REUSE_PY:-python}               # 例: REUSE_PY=$CONDA_PREFIX/bin/python
+    if ! py_err=$($PY -c 'import torch, sys; print(sys.executable, torch.__version__)' 2>&1); then
+        echo "REUSE 要读 checkpoint, 但 '$PY -c \"import torch\"' 失败 (CONDA_PREFIX=${CONDA_PREFIX:-未激活}," >&2
+        echo "  $PY = $(command -v $PY 2>/dev/null || echo 找不到)); 报错末尾:" >&2
+        echo "$py_err" | tail -n 15 | sed 's/^/    /' >&2
+        exit 2
+    fi
+    echo "=== 复用检查用 $py_err ==="
     for pair in $REUSE; do
         id=${pair%%=*}
         src=${pair#*=}
@@ -120,7 +129,7 @@ if [[ -n "$REUSE" ]]; then
         link_flag=(--link)
         [[ "$DRY" == "1" ]] && link_flag=()
         set +e
-        python scripts/ablation_mv/reuse.py --exp "$id" --run "$src" --epochs "$ep" "${link_flag[@]}"
+        $PY scripts/ablation_mv/reuse.py --exp "$id" --run "$src" --epochs "$ep" "${link_flag[@]}"
         rc=$?
         set -e
         case $rc in
