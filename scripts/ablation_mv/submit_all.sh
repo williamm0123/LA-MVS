@@ -34,7 +34,10 @@
 #                 链接已存在 (以前复用过) 时直接投测试。
 #   TRAIN=0       不投训练作业 (只处理 REUSE)。
 #   AVG=1         测试时另融一份多视角平均的参考 (ply_avg)。
-#   FORCE=1       已有 run 目录 / 测试结果 / 队列里同名作业的行也照投 (train_umhpc.sh 会把旧目录归档后重训)。
+#   FORCE=1       队列里已有 / 已有 checkpoint / 已有测试结果的行也照投 (train_umhpc.sh 会把旧目录归档后重训)。
+#                 不加时: 队列里有同名作业 (含旧版本的 ablmv_<ID> 名字)、已有 model/latest.pth、复用链接、或目录最近
+#                 60 分钟内有写入的行跳过; 只剩以前失败 / 取消留下的空目录的行照投。某个 sbatch 被拒 (例如作业数上限)
+#                 时其余行照样投, 末尾逐行列出 已投 / 跳过 (原因) / 失败 (sbatch 报错); 有失败时退出码 1。
 #   DRY=1         只打印, 不 sbatch。
 #
 # ---- 口径 (与 FULL = MVMDS_LAPE_S2_DTU_E10 完全相同) -----------------------------------------------
@@ -45,7 +48,8 @@
 #   汇总: python3 scripts/ablation/collect.py --suite mv   (-> log/ablation_mv/summary.{md,csv})
 #   预设表与说明: ablation_mv.py (python3 ablation_mv.py --list), scripts/ablation_mv/{README,PLAN}.md
 # =============================================================================
-set -euo pipefail
+# 不用 set -e: 某个 sbatch 被拒 (例如 QOS / 账户的作业数上限) 时照样处理其余各行, 末尾逐行汇总原因。
+set -uo pipefail
 PROJECT_DIR=${PROJECT_DIR:-$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)}
 if [[ ! -f "$PROJECT_DIR/ablation_mv.py" ]]; then
     echo "PROJECT_DIR=$PROJECT_DIR 不是仓库根目录 (没有 ablation_mv.py)" >&2
@@ -94,51 +98,98 @@ epochs_of() {   # $1 = EXP -> epochs of its tier (EPOCHS=... overrides)
 run_name() {    # $1 = EXP, $2 = seed number, $3 = epochs
     if [[ "$2" == "1" ]]; then echo "ABLMV_$1_E$3"; else echo "ABLMV_$1_E$3_S$2"; fi
 }
-QUEUED=$(squeue -u "$USER" -h -o %j 2>/dev/null || true)
-queued() { grep -qx "$1" <<<"$QUEUED"; }
+# 队列里的作业: "名字 作业号 状态"。名字按本脚本的 ablmv_<ID>_E<ep>[_S<n>], 也认更早版本的 ablmv_<ID>[_S<n>]
+if ! QUEUED=$(squeue -u "$USER" -h -o "%j %i %T" 2>/dev/null); then
+    echo "WARNING: squeue 不可用, 不检查队列里的重复作业" >&2
+    QUEUED=""
+fi
+queued() {   # $1... = 作业名候选 -> "作业号 状态" (找不到则空)
+    local n
+    for n in "$@"; do
+        awk -v n="$n" '$1 == n {print $2 " " $3; f = 1; exit} END {exit !f}' <<<"$QUEUED" && return 0
+    done
+    return 0
+}
 N_TRAIN=0
 N_REUSE=0
 N_TEST=0
+OK_LIST=""
+SKIP_LIST=""
+FAIL_LIST=""
+note() { echo "$2"; printf -v "$1" '%s\n  %s' "${!1}" "$2"; }   # $1 = 列表变量名, $2 = 一行
 
-run() {   # 打印并 (非 DRY 时) 执行
-    echo "${*}"
-    [[ "$DRY" == "1" ]] || "$@"
+run_sbatch() {   # $1 = 标签 (run 名), 其余 = sbatch 参数; 失败不退出, 记进汇总
+    local label=$1 out
+    shift
+    echo "sbatch $*"
+    if [[ "$DRY" == "1" ]]; then
+        printf -v OK_LIST '%s\n  %s' "$OK_LIST" "$label  [DRY]"
+        return 0
+    fi
+    if out=$(sbatch "$@" 2>&1); then
+        echo "    $out"
+        printf -v OK_LIST '%s\n  %s' "$OK_LIST" "$label  job ${out##* }"
+        return 0
+    fi
+    echo "    !! sbatch 失败: $out" >&2
+    printf -v FAIL_LIST '%s\n  %s' "$FAIL_LIST" "$label  $(tr '\n' ' ' <<<"$out")"
+    return 1
 }
 
 submit_train() {   # $1 = EXP, $2 = seed number, $3 = epochs [, $4 = REUSE_FROM]
-    local r job extra=""
+    local r job legacy info dir recent extra=""
     r=$(run_name "$1" "$2" "$3")
     job="ablmv_${r#ABLMV_}"
+    legacy="ablmv_$1$( [[ "$2" != "1" ]] && echo "_S$2" )"
+    dir="log/experiments/$r"
     if [[ "$FORCE" != "1" ]]; then
-        if [[ -e "log/experiments/$r" || -L "log/experiments/$r" ]]; then
-            echo "跳过 $r: log/experiments/$r 已存在 (训练中 / 已训完 / 复用链接); 确要重训加 FORCE=1"
-            return
+        info=$(queued "$job" "$legacy")
+        if [[ -n "$info" ]]; then
+            note SKIP_LIST "跳过 $r: 队列里已有 (job $info)"
+            return 0
         fi
-        if queued "$job"; then
-            echo "跳过 $r: 队列里已有作业 $job"
-            return
+        if [[ -L "$dir" ]]; then
+            note SKIP_LIST "跳过 $r: 复用链接 -> $(readlink "$dir")"
+            return 0
+        fi
+        if [[ -f "$dir/model/latest.pth" ]]; then
+            note SKIP_LIST "跳过 $r: 已有 checkpoint 但没有作业在跑; 没训完就续训: FRESH=0 EXP=$1 SEED=$2 EPOCHS=$3 sbatch -J $job scripts/ablation_mv/train_umhpc.sh"
+            return 0
+        fi
+        if [[ -d "$dir" ]]; then
+            recent=$(find "$dir" -type f -mmin -60 -print -quit 2>/dev/null)
+            if [[ -n "$recent" ]]; then
+                note SKIP_LIST "跳过 $r: 没有 checkpoint, 但最近 60 分钟内有写入 ($recent), 可能有别的作业在用; 确认后 FORCE=1"
+                return 0
+            fi
+            echo "$r: 目录是以前失败 / 取消的作业留下的 (没有 checkpoint, 没有作业), 重投; 训练脚本会先把它归档"
         fi
     fi
     [[ -n "${4:-}" ]] && extra=",REUSE_FROM=$4"
-    run sbatch -J "$job" --export="ALL,EXP=$1,SEED=$2,EPOCHS=$3,AVG=$AVG$extra" scripts/ablation_mv/train_umhpc.sh
-    if [[ -n "${4:-}" ]]; then N_REUSE=$((N_REUSE + 1)); else N_TRAIN=$((N_TRAIN + 1)); fi
+    if run_sbatch "$r" -J "$job" --export="ALL,EXP=$1,SEED=$2,EPOCHS=$3,AVG=$AVG$extra" scripts/ablation_mv/train_umhpc.sh; then
+        if [[ -n "${4:-}" ]]; then N_REUSE=$((N_REUSE + 1)); else N_TRAIN=$((N_TRAIN + 1)); fi
+    fi
+    return 0
 }
 
 submit_test() {   # $1 = run name under log/experiments
-    local r=$1
+    local r=$1 info
     if [[ "$FORCE" != "1" ]]; then
         if [[ -f "log/ablation_mv/$r/depth_cache/metrics.json" ]]; then
-            echo "跳过 $r 的测试: log/ablation_mv/$r 已有结果 (重测加 FORCE=1)"
-            return
+            note SKIP_LIST "跳过 $r 的测试: log/ablation_mv/$r 已有结果 (重测加 FORCE=1)"
+            return 0
         fi
-        if queued "ablmv_test_${r#ABLMV_}"; then
-            echo "跳过 $r 的测试: 队列里已有作业 ablmv_test_${r#ABLMV_}"
-            return
+        info=$(queued "ablmv_test_${r#ABLMV_}")
+        if [[ -n "$info" ]]; then
+            note SKIP_LIST "跳过 $r 的测试: 队列里已有 (job $info)"
+            return 0
         fi
     fi
-    run sbatch -J "ablmv_test_${r#ABLMV_}" \
-        --export="ALL,RUN_NAME=$r,ROOT=log/ablation_mv/$r,CONF_KEEP_REF=-1,AVG=$AVG" scripts/ablation/test_umhpc.sh
-    N_TEST=$((N_TEST + 1))
+    if run_sbatch "$r (测试)" -J "ablmv_test_${r#ABLMV_}" \
+            --export="ALL,RUN_NAME=$r,ROOT=log/ablation_mv/$r,CONF_KEEP_REF=-1,AVG=$AVG" scripts/ablation/test_umhpc.sh; then
+        N_TEST=$((N_TEST + 1))
+    fi
+    return 0
 }
 
 # ---- 1. 复用已有 run: 核对在作业里做
@@ -155,7 +206,7 @@ for pair in $REUSE; do
         submit_test "$r"
     elif [[ ! -d "log/experiments/$src" ]]; then
         if [[ "$id" == "FULL" ]]; then
-            echo "REUSE: 没有 log/experiments/$src, FULL 种子 #1 不投" >&2
+            note SKIP_LIST "跳过 FULL 种子 #1: 没有 log/experiments/$src"
         else
             echo "REUSE: 没有 log/experiments/$src, $id 照常训练"
             SKIP=${SKIP% $id}
@@ -171,7 +222,7 @@ if [[ "$TRAIN" == "1" ]]; then
     for e in $EXPS; do
         [[ "$e" == "FULL" ]] && continue      # FULL 种子 #1 = MVMDS_LAPE_S2_DTU_E10, 只复用
         if [[ " $SKIP " == *" $e "* ]]; then
-            echo "跳过 $e (SKIP / 复用)"
+            echo "$e: 走复用 / SKIP, 不在这里投训练"
             continue
         fi
         ep=$(epochs_of "$e")
@@ -180,7 +231,7 @@ if [[ "$TRAIN" == "1" ]]; then
     done
     for ep in $SHORT; do    # 短程行的同配方对照
         if [[ " $SKIP " == *" FULL_E$ep "* ]]; then
-            echo "跳过 FULL_E$ep (SKIP)"
+            note SKIP_LIST "跳过 ABLMV_FULL_E$ep: SKIP"
             continue
         fi
         submit_train FULL 1 "$ep"
@@ -191,5 +242,18 @@ if [[ "$TRAIN" == "1" ]]; then
         done
     fi
 fi
-echo "=== $( [[ "$DRY" == "1" ]] && echo "[DRY] 将" )投训练 $N_TRAIN 个, 复用核对 $N_REUSE 个 (不可复用时同一作业改为训练), 测试 $N_TEST 个 ==="
-echo "=== 查看: squeue -u \$USER ;  日志: logs/ablmv_<ID>_E<ep>_<jobid>.out ;  汇总: python3 scripts/ablation/collect.py --suite mv ==="
+# ---- 3. 汇总
+D=$( [[ "$DRY" == "1" ]] && echo "[DRY] " )
+echo
+echo "======================== 汇总 ========================"
+echo "${D}已投: 训练 $N_TRAIN, 复用核对 $N_REUSE (不可复用时同一作业改为训练), 测试 $N_TEST${OK_LIST}"
+[[ -n "$SKIP_LIST" ]] && echo "跳过:${SKIP_LIST}"
+if [[ -n "$FAIL_LIST" ]]; then
+    echo "sbatch 失败:${FAIL_LIST}"
+    if grep -qiE "QOSMax|AssocMax|MaxSubmit|MaxJobs|limit" <<<"$FAIL_LIST"; then
+        echo "看起来是 QOS / 账户的作业数上限。查看上限:  sacctmgr -n show qos long format=Name%12,MaxSubmitPU,MaxJobsPU,MaxTRESPU%30"
+        echo "等前面的作业结束、名额空出来后, 原样再执行同一条命令: 已投 / 在队列里 / 已有 checkpoint 的行会自动跳过。"
+    fi
+fi
+echo "查看: squeue -u \$USER ;  日志: logs/ablmv_<ID>_E<ep>_<jobid>.out ;  汇总: python3 scripts/ablation/collect.py --suite mv"
+[[ -z "$FAIL_LIST" ]]
