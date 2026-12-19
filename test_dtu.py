@@ -224,6 +224,20 @@ def fuse_scan(scan_dir: Path, ply_path: Path, mask_dir: Path | None, mode: str,
             "missing_src": missing, "seconds": round(time.time() - t0, 1)}
 
 
+def fusion_setting(filt: str, conf: float, conf_keep_ref: float) -> dict:
+    """What decides a fused PLY (besides the depth cache): compared before reusing existing PLYs."""
+    return {"method": "monomvsnet_" + filt, "conf": float(conf), "conf_keep_ref": float(conf_keep_ref)}
+
+
+def manifest_setting(manifest: dict) -> dict:
+    """fusion_setting of an existing fusion_manifest.json. Manifests from before --conf-keep-ref have no
+    top-level conf_keep_ref (they fused with 0.75); their params.conf_keep_ref is the constant default,
+    and so is that of later manifests up to 2026-12-19 — the top-level field is the one that was used."""
+    f = manifest.get("fusion", {})
+    ckr = f.get("conf_keep_ref", DYNAMIC["conf_keep_ref"])
+    return {"method": f.get("method"), "conf": float(f.get("conf", float("nan"))), "conf_keep_ref": float(ckr)}
+
+
 def _fuse_one(job):
     return fuse_scan(*job)
 
@@ -240,6 +254,14 @@ def fuse(args) -> None:
         scans = [d for d in scans if d.name in want]
         if missing := want - {d.name for d in scans}:
             raise SystemExit(f"缓存里没有: {sorted(missing)}")
+    manifest_path = ply_dir / "fusion_manifest.json"
+    want_setting = fusion_setting(args.filter, args.conf, args.conf_keep_ref)
+    if args.skip_existing and manifest_path.is_file() and any(ply_dir.glob("mvsnet*_l3.ply")):
+        # skipping PLYs fused with another setting would leave a directory of mixed fusions
+        have = manifest_setting(json.loads(manifest_path.read_text(encoding="utf-8")))
+        if have != want_setting:
+            raise SystemExit(f"[fuse] {ply_dir} 里的 PLY 是按 {have} 融合的, 这次要的是 {want_setting}; "
+                             f"换一个 --ply-dir, 或加 --no-skip-existing 全部重融")
     jobs = []
     skipped = []
     for d in scans:
@@ -253,7 +275,6 @@ def fuse(args) -> None:
     print(f"[fuse] {len(jobs)} 个 scan, filter={args.filter} conf>{args.conf} conf_key={args.conf_key} "
           f"-> {ply_dir}", flush=True)
 
-    manifest_path = ply_dir / "fusion_manifest.json"
     if not jobs and manifest_path.is_file():
         print(f"[fuse] 全部已有 PLY，保留现有 {manifest_path}")
         return
@@ -275,7 +296,7 @@ def fuse(args) -> None:
         "depth_cache": str(Path(args.out).resolve()),
         "fusion": {"method": "monomvsnet_" + args.filter, "conf": args.conf, "conf_key": sorted(keys),
                    "conf_keep_ref": args.conf_keep_ref,
-                   "params": DYNAMIC if args.filter == "dynamic" else FIXED},
+                   "params": dict(DYNAMIC, conf_keep_ref=args.conf_keep_ref) if args.filter == "dynamic" else FIXED},
         "scans": results,
         "skipped_existing_scans": skipped,
     }

@@ -13,7 +13,7 @@
 #SBATCH --error=logs/%x_%j.err
 
 # =============================================================================
-# lape_s2 (多视角单目) 消融: 一个预设 = 一个作业 = 一张 A100-80GB。DTU 从头训练 10 epoch,
+# lape_s2 (多视角单目) 消融: 一个预设 = 一个作业 = 一张 A100-80GB。DTU 从头训练 EPOCHS (默认 10; submit_all.sh 按 tier 给 10 / 5),
 # 训完自动投 DTU 测试作业 (scripts/ablation/test_umhpc.sh, 结果写到 log/ablation_mv/<run>/)。
 # 全部说明 (实验表、预期、汇总): scripts/ablation_mv/README.md
 #
@@ -29,7 +29,8 @@
 #   SEED=1/2/3 是种子编号, 实际种子 = 20260526 + 1000*(SEED-1), SEED=1 与 FULL 相同。
 # 超时自动续投: slurm 在超时前 15 分钟发 USR1, 保存 latest.pth 后以 FRESH=0 重投本脚本。
 #   手动续训: FRESH=0 EXP=<id> [SEED=<n>] sbatch scripts/ablation_mv/train_umhpc.sh
-# 训完 (退出码 0) 且 AUTO_TEST=1 (默认) 时自动投测试。
+# 训完 (退出码 0) 且 AUTO_TEST=1 (默认) 时自动投测试; 主点云按 "融合不平均" (CONF_KEEP_REF=-1) 存到
+#   log/ablation_mv/<run>/ply_dypcd, AVG=1 时另存平均融合参考到 ply_avg。
 #
 # 输出: log/experiments/$RUN_NAME/{model/{latest,best}.pth, tensorboard, config.json}
 # =============================================================================
@@ -67,6 +68,7 @@ FRESH=${FRESH:-1}                        # 1 = 新 run (归档同名旧目录, -
 CHAIN=${CHAIN:-0}
 MAX_CHAIN=${MAX_CHAIN:-8}
 AUTO_TEST=${AUTO_TEST:-1}
+AVG=${AVG:-0}                  # 1: 自动测试时另融一份多视角平均的参考 (ply_avg)
 # lr: 3e-4 @ 全局 batch 2, 按 sqrt 缩放 (与 train_lape_gru_umhpc.sh 同一规则)
 LR_REF=${LR_REF:-3e-4}
 LR_REF_BATCH=${LR_REF_BATCH:-2}
@@ -188,15 +190,17 @@ if [[ $RC -eq 124 ]]; then
     fi
     NEXT=$((CHAIN + 1))
     echo "=== 超时存档完成, 续投第 $NEXT 次 ==="
-    sbatch -J "ablmv_${EXP}${SUFFIX}" \
-        --export=ALL,FRESH=0,CHAIN=$NEXT,EXP=$EXP,SEED=$SEED,RUN_NAME=$RUN_NAME,PER_GPU_BATCH=$PER_GPU_BATCH,LR=$LR,EPOCHS=$EPOCHS,STEPS=$STEPS,WARP_CHANNELS=$WARP_CHANNELS,DA3_RES=$DA3_RES,AUTO_TEST=$AUTO_TEST \
+    sbatch -J "ablmv_${RUN_NAME#ABLMV_}" \
+        --export=ALL,FRESH=0,CHAIN=$NEXT,EXP=$EXP,SEED=$SEED,RUN_NAME=$RUN_NAME,PER_GPU_BATCH=$PER_GPU_BATCH,LR=$LR,EPOCHS=$EPOCHS,STEPS=$STEPS,WARP_CHANNELS=$WARP_CHANNELS,DA3_RES=$DA3_RES,AUTO_TEST=$AUTO_TEST,AVG=$AVG \
         "$PROJECT_DIR/scripts/ablation_mv/train_umhpc.sh"
     exit 0
 fi
 echo "=== ablation_mv.py 退出码 $RC ==="
 if [[ $RC -eq 0 && "$AUTO_TEST" == "1" ]]; then
     echo "=== 训练完成, 投 DTU 测试: RUN_NAME=$RUN_NAME ==="
-    sbatch -J "ablmv_test_${EXP}${SUFFIX}" --export=ALL,RUN_NAME=$RUN_NAME,ROOT=log/ablation_mv/$RUN_NAME \
+    # 主点云 = 融合不平均 (CONF_KEEP_REF=-1, PLAN.md 4.1); AVG=1 时另存平均融合参考到 ply_avg
+    sbatch -J "ablmv_test_${RUN_NAME#ABLMV_}" \
+        --export=ALL,RUN_NAME=$RUN_NAME,ROOT=log/ablation_mv/$RUN_NAME,CONF_KEEP_REF=-1,AVG=$AVG \
         "$PROJECT_DIR/scripts/ablation/test_umhpc.sh"
 fi
 exit $RC
