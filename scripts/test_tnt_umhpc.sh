@@ -53,6 +53,7 @@ OUT=${OUT:-log/tnt/${TAG}_v${NUM_VIEWS}_r${RESIZE}}
 PLY_DIR=${PLY_DIR:-$OUT/ply}
 PHASE=${PHASE:-all}
 CONF=${CONF:-0.55}
+CONF_KEEP_REF=${CONF_KEEP_REF:-0.75}         # conf 超过它保留参考深度, -1 = 永不多视角平均 (DTU 上 comp 更好)
 FUSE_WORKERS=${FUSE_WORKERS:-3}         # 每个 worker 整场景驻留内存 (Palace ~16 GB)
 
 set +u
@@ -79,7 +80,7 @@ SCENE_ARGS=()
 echo "=================================================================="
 echo " T&T  tag=$TAG  job=${SLURM_JOB_ID:-manual}  host=$(hostname)  git=$(git rev-parse --short=12 HEAD 2>/dev/null || echo unknown)"
 echo " ckpt=$CKPT  phase=$PHASE"
-echo " tnt=$TNT_ROOT  scenes=${SCENES:-all}  views=$NUM_VIEWS  resize=$RESIZE  conf=$CONF"
+echo " tnt=$TNT_ROOT  scenes=${SCENES:-all}  views=$NUM_VIEWS  resize=$RESIZE  conf=$CONF  keep_ref=$CONF_KEEP_REF"
 echo " out=$OUT  ply=$PLY_DIR  da3=$DA3_ROOT"
 echo "=================================================================="
 nvidia-smi -L || true
@@ -114,7 +115,7 @@ fi
 # ---- 2. inference + fusion ----------------------------------------------------
 args=(--phase "$PHASE" --tt-root "$TNT_ROOT" --out "$OUT" --ply-dir "$PLY_DIR"
       --num-views "$NUM_VIEWS" --resize-scale "$RESIZE" --da3-root "$DA3_ROOT"
-      --conf "$CONF" --workers "$FUSE_WORKERS" --profile umhpc ${SCENE_ARGS[@]+"${SCENE_ARGS[@]}"})
+      --conf "$CONF" --conf-keep-ref "$CONF_KEEP_REF" --workers "$FUSE_WORKERS" --profile umhpc ${SCENE_ARGS[@]+"${SCENE_ARGS[@]}"})
 [[ "$PHASE" != "fuse" ]] && args+=(--ckpt "$CKPT")
 python test_tt_moa.py "${args[@]}"
 echo "=== done -> $PLY_DIR ==="

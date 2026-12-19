@@ -74,6 +74,9 @@ def parse_args(argv=None):
     p.add_argument("--filter", choices=["dynamic", "fixed"], default="dynamic")
     p.add_argument("--conf", type=float, default=None, help="default dynamic 0.55 / fixed 0.6")
     p.add_argument("--conf-key", choices=["auto", "conf_last", "conf"], default="conf_last")
+    p.add_argument("--conf-keep-ref", type=float, default=DYNAMIC["conf_keep_ref"],
+                   help="dynamic fusion: conf above this keeps the ref depth instead of the multi-view "
+                        "average (MonoMVSNet 0.75); -1 = never average")
     p.add_argument("--workers", type=int, default=3, help="scenes fused in parallel")
     args = p.parse_args(argv)
     if args.phase != "fuse" and not args.ckpt:
@@ -164,6 +167,7 @@ def infer(args, scenes) -> dict:
             finally:
                 if tmp is not None:
                     tmp.unlink(missing_ok=True)
+            del out, pred, batch                 # 下一张 forward 前释放 (lape_s2 峰值)
             if (k + 1) % 25 == 0 or k + 1 == len(todo):
                 dt = time.time() - t0
                 print(f"[tnt] {scene} {k + 1}/{len(todo)}  {dt / (k + 1):.2f}s/view  "
@@ -208,8 +212,9 @@ def fuse(args, scenes) -> None:
         if args.skip_existing and ply.is_file():
             print(f"[fuse] skip {scene} (have {ply.name})")
             continue
-        jobs.append((sd, ply, None, args.filter, args.conf, args.conf_key))
-    print(f"[fuse] {len(jobs)} scenes, filter={args.filter} conf>{args.conf} ({args.conf_key}) -> {ply_dir}",
+        jobs.append((sd, ply, None, args.filter, args.conf, args.conf_key, args.conf_keep_ref))
+    print(f"[fuse] {len(jobs)} scenes, filter={args.filter} conf>{args.conf} ({args.conf_key}) "
+          f"keep_ref>{args.conf_keep_ref} -> {ply_dir}",
           flush=True)
     results = []
     with ProcessPoolExecutor(max_workers=max(args.workers, 1)) as ex:
@@ -224,7 +229,7 @@ def fuse(args, scenes) -> None:
         "timestamp": datetime.datetime.now().astimezone().isoformat(),
         "depth_cache": str(out_root.resolve()),
         "fusion": {"method": "monomvsnet_" + args.filter, "conf": args.conf, "conf_key": args.conf_key,
-                   "params": DYNAMIC if args.filter == "dynamic" else FIXED},
+                   "conf_keep_ref": args.conf_keep_ref, "params": DYNAMIC if args.filter == "dynamic" else FIXED},
         "scenes": [r for r in old if r.get("scan") not in done] + results}, indent=2))
 
 
