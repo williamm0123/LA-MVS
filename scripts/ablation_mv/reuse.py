@@ -1,4 +1,5 @@
-"""Can an existing run stand in for an ablation_mv preset? (scripts/ablation_mv/submit_all.sh REUSE=...)
+"""Can an existing run stand in for an ablation_mv preset? (submit_all.sh REUSE="ID=run" -> train_umhpc.sh
+REUSE_FROM=run runs this inside the job, on the compute node: the login node never imports torch)
 
     conda activate uprmvs
     python scripts/ablation_mv/reuse.py --exp NOS2 --run MVMDS_LAPE_DTU_E10            # check only

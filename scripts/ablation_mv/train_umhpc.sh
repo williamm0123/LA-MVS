@@ -20,6 +20,8 @@
 #   cd <仓库根目录> && git checkout dev && git pull && mkdir -p logs
 #   EXP=NOSRC sbatch -J ablmv_NOSRC scripts/ablation_mv/train_umhpc.sh      # run = ABLMV_NOSRC_E10
 #   EXP=FULL SEED=2 sbatch -J ablmv_FULL_S2 scripts/ablation_mv/train_umhpc.sh   # run = ABLMV_FULL_E10_S2
+#   EXP=NOS2 REUSE_FROM=MVMDS_LAPE_DTU_E10 sbatch scripts/ablation_mv/train_umhpc.sh   # 能复用就只测试, 否则照常训练
+#   只能 sbatch: 不在 slurm 作业里 (登录节点直接 bash) 会立即退出, 不做 GPU 检查
 #   bash scripts/ablation_mv/submit_all.sh                                 # 一次投完 (按 tier)
 #   python ablation_mv.py --list                                           # 实验 id 一览
 #
@@ -43,6 +45,12 @@ if [[ ! -f "$PROJECT_DIR/ablation_mv.py" ]]; then
     exit 2
 fi
 cd "$PROJECT_DIR"
+if [[ -z "${SLURM_JOB_ID:-}" ]]; then
+    # GPU 检查、复用核对和训练都只在计算节点上做; 登录节点只负责 sbatch
+    echo "train_umhpc.sh 只能用 sbatch 提交 (EXP=<id> sbatch scripts/ablation_mv/train_umhpc.sh);" >&2
+    echo "  一次投完: 在登录节点 bash scripts/ablation_mv/submit_all.sh" >&2
+    exit 2
+fi
 
 EXP=${EXP:?需要 EXP=<id>, 见 python ablation_mv.py --list}
 SEED=${SEED:-1}                          # 种子编号 1/2/3
@@ -90,6 +98,44 @@ mkdir -p logs
 
 python -c 'import sys, ablation_mv as ablation; sys.exit(sys.argv[1] not in ablation.EXPERIMENTS)' "$EXP" \
     || { echo "EXP=$EXP 不认识 (python ablation_mv.py --list)" >&2; exit 2; }
+
+# ---- 复用已有 run (submit_all.sh 的 REUSE="ID=run" 会带 REUSE_FROM=run 投到这里): 在计算节点上读 checkpoint
+#   可复用 -> 链接 log/experiments/ABLMV_<ID>_E<ep> -> run, 投测试作业, 不训练
+#   未训完 -> 不训练也不测试 (不起重复训练), 训完后再投一次
+#   不一致 / 找不到 -> 本作业照常训练这个预设 (FULL 除外: FULL 种子 #1 只复用, 从不在这里重训)
+REUSE_FROM=${REUSE_FROM:-}
+export -n REUSE_FROM 2>/dev/null || true   # 不带进续投 / 测试作业 (它们用 sbatch --export=ALL)
+if [[ -n "$REUSE_FROM" ]]; then
+    if [[ "$SEED" != "1" || "$RUN_NAME" != "ABLMV_${EXP}_E${EPOCHS}" ]]; then
+        echo "REUSE_FROM 只用于种子 #1 且 RUN_NAME 为默认的 ABLMV_${EXP}_E${EPOCHS} (现在 SEED=$SEED RUN_NAME=$RUN_NAME)" >&2
+        exit 2
+    fi
+    echo "=== 复用检查: $EXP <- log/experiments/$REUSE_FROM (job=$SLURM_JOB_ID host=$(hostname)) ==="
+    set +e
+    python scripts/ablation_mv/reuse.py --exp "$EXP" --run "$REUSE_FROM" --epochs "$EPOCHS" --link
+    RRC=$?
+    set -e
+    case $RRC in
+        0)
+            if [[ "$AUTO_TEST" == "1" ]]; then
+                echo "=== 复用 $REUSE_FROM 作 $RUN_NAME, 投 DTU 测试 ==="
+                sbatch -J "ablmv_test_${RUN_NAME#ABLMV_}" \
+                    --export=ALL,RUN_NAME=$RUN_NAME,ROOT=log/ablation_mv/$RUN_NAME,CONF_KEEP_REF=-1,AVG=$AVG \
+                    "$PROJECT_DIR/scripts/ablation/test_umhpc.sh"
+            fi
+            exit 0 ;;
+        3)
+            echo "=== $REUSE_FROM 还没训完: 不训练也不测试; 训完后在登录节点重投:" \
+                 "REUSE=\"$EXP=$REUSE_FROM\" TRAIN=0 bash scripts/ablation_mv/submit_all.sh ==="
+            exit 0 ;;
+        *)
+            if [[ "$EXP" == "FULL" ]]; then
+                echo "=== FULL 种子 #1 ($REUSE_FROM) 不能复用 (退出码 $RRC, 见上面的差异), 不在这里重训 ===" >&2
+                exit 1
+            fi
+            echo "=== $REUSE_FROM 不能复用 (退出码 $RRC), 本作业照常训练 $RUN_NAME ===" ;;
+    esac
+fi
 
 RUN_DIR="log/experiments/$RUN_NAME"
 if [[ "$FRESH" == "1" ]]; then
