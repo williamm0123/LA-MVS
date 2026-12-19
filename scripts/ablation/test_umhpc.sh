@@ -20,6 +20,8 @@
 #   RUN_NAME=LAPE_GRU_DTU_E10 sbatch scripts/ablation/test_umhpc.sh      # FULL 的 seed 1
 #   PHASE=fuse RUN_NAME=... sbatch scripts/ablation/test_umhpc.sh        # 只重融
 #   PHASE=score RUN_NAME=... bash scripts/ablation/test_umhpc.sh         # 只打分 (可在本地跑)
+#   PHASE=fuse CONF_KEEP_REF=-1 PLY_DIR=log/ablation/<run>/ply_noavg RUN_NAME=... sbatch ...   # 不平均融合
+#   ROOT=log/ablation_mv/<run> RUN_NAME=<run> sbatch ...                 # lape_s2 消融 (scripts/ablation_mv)
 #
 # CKPT 默认 latest.pth (退火到底的那一份; E10 论文数字也是 latest), 想用 best: CKPT_KIND=best
 # 输出 (scripts/ablation/collect.py 从这里读):
@@ -46,7 +48,8 @@ NUM_WORKERS=${NUM_WORKERS:-8}
 FUSE_WORKERS=${FUSE_WORKERS:-8}
 ROOT=${ROOT:-log/ablation/$RUN_NAME}
 OUT=$ROOT/depth_cache
-PLY_DIR=$ROOT/ply_dypcd
+PLY_DIR=${PLY_DIR:-$ROOT/ply_dypcd}     # collect.py 只读 ply_dypcd; 其他融合设置请另给 PLY_DIR
+CONF_KEEP_REF=${CONF_KEEP_REF:-0.75}    # conf 超过它保留参考深度; -1 = 永不多视角平均
 NO_SKIP=${NO_SKIP:-0}
 FAST_DTU_DIR=${FAST_DTU_DIR:-$HOME/project/Fast-DTU-Evaluation}
 DTU_GT_DIR=${DTU_GT_DIR:-$HOME/project/dataset/DTU/SampleSet/MVS Data}
@@ -80,7 +83,7 @@ if [[ "$PHASE" != "score" ]]; then
         [[ -f "$CKPT" ]] || { echo "找不到 checkpoint: $CKPT" >&2; exit 1; }
     fi
     nvidia-smi -L || true
-    args=(--phase "$PHASE" --out "$OUT" --ply-dir "$PLY_DIR" --workers "$FUSE_WORKERS")
+    args=(--phase "$PHASE" --out "$OUT" --ply-dir "$PLY_DIR" --workers "$FUSE_WORKERS" --conf-keep-ref "$CONF_KEEP_REF")
     [[ "$NO_SKIP" == "1" ]] && args+=(--no-skip-existing)
     if [[ "$PHASE" != "fuse" ]]; then
         # 以下参数 test_dtu.py 原样转给 test_moa.py (结构从 checkpoint 的快照重建)

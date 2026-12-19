@@ -2,6 +2,7 @@
 
     python scripts/ablation/collect.py                      # -> stdout + log/ablation/summary.{md,csv}
     python scripts/ablation/collect.py --full-seed1 LAPE_GRU_DTU_E10
+    python scripts/ablation/collect.py --suite mv           # lape_s2 suite (ablation_mv.py, log/ablation_mv)
 
 Reads, per run directory log/ablation/<RUN>/ (written by scripts/ablation/test_umhpc.sh):
     depth_cache/metrics.json     overall.{abs_err, median, acc_1mm, acc_2mm, acc_4mm} and
@@ -24,6 +25,11 @@ from pathlib import Path
 REPO = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO))
 import ablation  # noqa: E402  (torch-free table)
+import ablation_mv  # noqa: E402
+
+# suite -> (preset module, run-name prefix, default results root, FULL seed-1 run)
+SUITES = {"lape": (ablation, "ABL", "log/ablation", "LAPE_GRU_DTU_E10"),
+          "mv": (ablation_mv, "ABLMV", "log/ablation_mv", "MVMDS_LAPE_S2_DTU_E10")}
 
 # (key, header, scale, digits, lower is better)
 COLUMNS = [
@@ -43,7 +49,6 @@ COLUMNS = [
     ("out_pixel_share", "out px%", 100.0, 2, True),
     ("out_error_share", "out err%", 100.0, 2, True),
 ]
-RUN_RE = re.compile(r"^ABL_(?P<exp>[A-Z0-9]+)_E\d+(?:_S(?P<seed>\d+))?$")
 MEAN_RE = re.compile(r"mean\s+(acc|comp|overall)\s*:?\s*([0-9.]+)")
 
 
@@ -68,11 +73,11 @@ def load_run(root: Path) -> dict[str, float]:
     return row
 
 
-def identify(run: str, full_seed1: str) -> tuple[str, int] | None:
+def identify(run: str, full_seed1: str, prefix: str, table: dict) -> tuple[str, int] | None:
     if run == full_seed1:
         return "FULL", 1
-    m = RUN_RE.match(run)
-    if not m or m["exp"] not in ablation.EXPERIMENTS:
+    m = re.match(rf"^{prefix}_(?P<exp>[A-Z0-9]+)_E\d+(?:_S(?P<seed>\d+))?$", run)
+    if not m or m["exp"] not in table:
         return None
     return m["exp"], int(m["seed"] or 1)
 
@@ -92,15 +97,20 @@ def fmt(mu: float | None, sd: float, scale: float, digits: int) -> str:
 
 def main(argv=None) -> None:
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("--root", default=str(REPO / "log/ablation"))
-    p.add_argument("--full-seed1", default="LAPE_GRU_DTU_E10", help="run name that is FULL seed 1")
+    p.add_argument("--suite", choices=list(SUITES), default="lape",
+                   help="lape: ablation.py (single-view LAPE); mv: ablation_mv.py (lape_s2)")
+    p.add_argument("--root", default=None, help="default log/ablation (lape) / log/ablation_mv (mv)")
+    p.add_argument("--full-seed1", default=None, help="run name that is FULL seed 1 (default per suite)")
     p.add_argument("--out", default=None, help="default <root>/summary")
     args = p.parse_args(argv)
-    root = Path(args.root)
+    mod, prefix, def_root, def_full = SUITES[args.suite]
+    table = mod.EXPERIMENTS
+    root = Path(args.root) if args.root else REPO / def_root
+    full_seed1 = args.full_seed1 or def_full
     runs: dict[str, dict[int, dict]] = {}
     per_run = []
     for d in sorted(root.glob("*/")) if root.is_dir() else []:
-        ident = identify(d.name, args.full_seed1)
+        ident = identify(d.name, full_seed1, prefix, table)
         if ident is None:
             continue
         row = load_run(d)
@@ -110,18 +120,18 @@ def main(argv=None) -> None:
         runs.setdefault(exp, {})[seed] = row
         per_run.append({"run": d.name, "exp": exp, "seed": seed, **row})
     if not per_run:
-        raise SystemExit(f"没有找到结果: {root}/<ABL_*>/depth_cache/metrics.json (先跑 scripts/ablation/test_umhpc.sh)")
+        raise SystemExit(f"没有找到结果: {root}/<{prefix}_*>/depth_cache/metrics.json (先跑 scripts/ablation/test_umhpc.sh)")
 
-    header = ["ID", "paper", "n"] + [c[1] for c in COLUMNS] + ["ΔOverall", "ΔMAE"]
+    header = ["ID", "paper" if args.suite == "lape" else "tier", "n"] + [c[1] for c in COLUMNS] + ["ΔOverall", "ΔMAE"]
     lines = ["| " + " | ".join(header) + " |", "|" + "---|" * len(header)]
     agg_rows = []
     full = {k: mean_std([r[k] for r in runs["FULL"].values() if k in r])[0]
             for k in ("overall", "abs_err") if "FULL" in runs and any(k in r for r in runs["FULL"].values())}
-    for exp, spec in ablation.EXPERIMENTS.items():
+    for exp, spec in table.items():
         if exp not in runs:
             continue
         seeds = runs[exp]
-        cells, agg = [], {"ID": exp, "paper": spec[0], "n": len(seeds)}
+        cells, agg = [], {"ID": exp, "paper": str(spec[0]), "n": len(seeds)}
         for key, _, scale, digits, _ in COLUMNS:
             vals = [r[key] for r in seeds.values() if key in r]
             if vals:
@@ -135,7 +145,7 @@ def main(argv=None) -> None:
                 cells.append(f"{agg[key] - full[key]:+.{digits}f}")
             else:
                 cells.append("-")
-        lines.append("| " + " | ".join([exp, spec[0], str(len(seeds))] + cells) + " |")
+        lines.append("| " + " | ".join([exp, str(spec[0]), str(len(seeds))] + cells) + " |")
         agg_rows.append(agg)
 
     table = "\n".join(lines)
