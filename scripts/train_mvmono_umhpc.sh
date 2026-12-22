@@ -198,6 +198,11 @@ if [[ "$FRESH" == "1" ]]; then
     RESUME=off
 else
     RESUME=auto
+    # 续训却没有 latest.pth 时 train_moa 会从 step 0 开训并写进同一目录; 宁可报错
+    if [[ ! -f "$RUN_DIR/model/latest.pth" && "${ALLOW_EMPTY_RESUME:-0}" != "1" ]]; then
+        echo "FRESH=0 但找不到 $RUN_DIR/model/latest.pth (RUN_NAME 对吗?); 确要从头开始请用 FRESH=1" >&2
+        exit 2
+    fi
 fi
 
 GIT_SHA=$(git rev-parse HEAD 2>/dev/null || echo unknown)
