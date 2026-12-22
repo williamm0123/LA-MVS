@@ -348,6 +348,9 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--val-list", default=None)
     p.add_argument("--max-val-samples", type=int, default=0, help="0 = whole val split")
     p.add_argument("--resume", default="auto", help="auto / off / path to a .pth")
+    p.add_argument("--resume-rewarm", type=int, default=0,
+                   help="允许从只含权重的 checkpoint (best.pth) 续训: 保留其 step 与原 lr 曲线, AdamW 状态"
+                        "重新开始, 并在续训的前 N 步把 lr 从 0 线性升回原曲线; 0 = 拒绝只含权重的文件")
     p.add_argument("--init-from", default=None,
                    help="load weights only (e.g. a --moa off baseline); modules absent there keep their init")
     p.add_argument("--init-strict", action="store_true",
@@ -736,6 +739,7 @@ def _run(args, config_fn=build_config, datasets_fn=build_datasets) -> None:
     if world_size() > 1:
         dist.barrier()
     start_step = 0
+    rewarm_steps = 0                         # >0 only when resuming a weights-only file (--resume-rewarm)
     ckpt_path = None
     if args.resume == "auto":
         cand = logger.model_dir / "latest.pth"
@@ -759,9 +763,15 @@ def _run(args, config_fn=build_config, datasets_fn=build_datasets) -> None:
                   f"的 commit ({(ck.get('git') or {}).get('commit', '?')[:12]})。")
         load_model_state(model, ck["model"])
         if ck.get("optimizer") is None:
-            raise SystemExit(f"[resume] {ckpt_path} has no optimizer state (weights-only); "
-                             f"use --init-from for weights, or resume from latest.pth")
-        optimizer.load_state_dict(ck["optimizer"])
+            if args.resume_rewarm <= 0:
+                raise SystemExit(f"[resume] {ckpt_path} has no optimizer state (weights-only); "
+                                 f"use --init-from for weights, resume from latest.pth, "
+                                 f"or pass --resume-rewarm N to continue with a fresh optimizer")
+            rewarm_steps = args.resume_rewarm
+            print(f"[resume] {ckpt_path} is weights-only: fresh AdamW state, "
+                  f"lr re-warmed over the first {rewarm_steps} steps")
+        else:
+            optimizer.load_state_dict(ck["optimizer"])
         states = ck.get("rng_by_rank")
         if states is not None and len(states) != world_size():
             raise SystemExit("[resume] checkpoint world size differs; use --init-from for a new run")
@@ -863,6 +873,8 @@ def _run(args, config_fn=build_config, datasets_fn=build_datasets) -> None:
             batch = {k: (v.to(device, non_blocking=True) if isinstance(v, torch.Tensor) else v)
                      for k, v in batch.items()}
             lr = lr_at(t.lr, t.warmup_steps, step, horizon)
+            if step - start_step < rewarm_steps:
+                lr *= (step - start_step + 1) / rewarm_steps
             for g in optimizer.param_groups:
                 g["lr"] = lr
             diag = step % t.log_interval == 0

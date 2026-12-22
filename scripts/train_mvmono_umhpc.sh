@@ -142,6 +142,7 @@ DETERMINISTIC=${DETERMINISTIC:-1}
 DA3_RES=${DA3_RES:-518}
 FRESH=${FRESH:-1}                        # 1 = 新 run (归档同名旧目录, --resume off); 0 = 续训
 CHAIN=${CHAIN:-0}
+RESUME_REWARM=${RESUME_REWARM:-0}       # >0: latest.pth 只含权重 (由 best.pth 复制) 时也续训, 新 AdamW + 前 N 步 lr 重新预热
 MAX_CHAIN=${MAX_CHAIN:-6}
 # lr: 3e-4 @ 全局 batch 2, 按 sqrt 缩放 (与 train_lape_gru_umhpc.sh 同一规则)
 LR_REF=${LR_REF:-3e-4}
@@ -247,6 +248,7 @@ args=(
     --val-interval "$VAL_INTERVAL"
     --ckpt-interval "$CKPT_INTERVAL"
     --resume "$RESUME"
+    --resume-rewarm "$RESUME_REWARM"
 )
 if [[ "$STEPS" -gt 0 ]]; then
     args+=(--max-steps "$STEPS")
@@ -283,7 +285,7 @@ if [[ $RC -eq 124 ]]; then
     NEXT=$((CHAIN + 1))
     echo "=== 超时存档完成, 续投第 $NEXT 次 ==="
     sbatch --job-name="$JOB_NAME" \
-        --export=ALL,FRESH=0,CHAIN=$NEXT,BRANCH=$BRANCH,RUN_NAME=$RUN_NAME,PER_GPU_BATCH=$PER_GPU_BATCH,LR=$LR,EPOCHS=$EPOCHS,STEPS=$STEPS,WARP_CHANNELS=$WARP_CHANNELS,DA3_RES=$DA3_RES,NUM_VIEWS=$NUM_VIEWS,MV_NUM_SRC=$MV_NUM_SRC,MV_AGG=$MV_AGG,DW=$DW,DW_LOGIT=$DW_LOGIT,MV_GRU_ITERS=$MV_GRU_ITERS,REFINE=$REFINE,SEED=$SEED \
+        --export=ALL,FRESH=0,CHAIN=$NEXT,BRANCH=$BRANCH,RUN_NAME=$RUN_NAME,PER_GPU_BATCH=$PER_GPU_BATCH,LR=$LR,EPOCHS=$EPOCHS,STEPS=$STEPS,WARP_CHANNELS=$WARP_CHANNELS,DA3_RES=$DA3_RES,NUM_VIEWS=$NUM_VIEWS,MV_NUM_SRC=$MV_NUM_SRC,MV_AGG=$MV_AGG,DW=$DW,DW_LOGIT=$DW_LOGIT,MV_GRU_ITERS=$MV_GRU_ITERS,REFINE=$REFINE,SEED=$SEED,RESUME_REWARM=$RESUME_REWARM \
         "$PROJECT_DIR/scripts/train_mvmono_umhpc.sh"
     exit 0
 fi
