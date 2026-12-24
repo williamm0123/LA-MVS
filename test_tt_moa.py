@@ -12,6 +12,8 @@ Outputs
     <ply-dir>/<Scene>.ply                        (default <out>/ply) — upload these, together with the
                                                  dataset's <Scene>.log, to the T&T site; there is no local GT
     <out>/run_manifest.json, <ply-dir>/fusion_manifest.json
+    <out>/perf/*.jsonl, <out>/perf_summary.{json,csv}   per-view forward time / peak memory
+                                                 (utils/infer_perf.py: forward only, no I/O)
 
 Network: rebuilt from the checkpoint's architecture snapshot. Behaviour fields the
 snapshot predates (global_solver / moa_gain / edge_snap — added after moa1) take
@@ -32,7 +34,7 @@ import datetime
 import json
 import tempfile
 import time
-from concurrent.futures import ProcessPoolExecutor
+from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
 from pathlib import Path
 
 import numpy as np
@@ -46,6 +48,7 @@ from scripts.build_da3_cache_mvs import TNT_SCENES
 from test_dtu import DYNAMIC, FIXED, fuse_scan
 from test_moa import cascade_confidence, last_stage_confidence, refine_confidence, valid_depth_cache
 from train_moa import collate, git_state, load_checkpoint, load_model_state
+from utils.infer_perf import PerfRecorder, model_params, summarize
 
 REPO = Path(__file__).resolve().parent
 MOA1_DEFAULTS = {"global_solver": ("huber",) * 3, "moa_gain": (1.0,) * 3, "edge_snap": (False,) * 3}
@@ -67,6 +70,7 @@ def parse_args(argv=None):
     p.add_argument("--da3-root", default=str(REPO / "log/da3_cache_tnt"),
                    help="DA3 cache, only for legacy (DINOv3) checkpoints; DA3-backbone models run it online")
     p.add_argument("--conf-window", type=int, default=1)
+    p.add_argument("--save-workers", type=int, default=3, help="threads compressing the NPZ caches")
     p.add_argument("--out", required=True)
     p.add_argument("--skip-existing", action=argparse.BooleanOptionalAction, default=True)
     # fusion
@@ -117,12 +121,27 @@ def build_model(args, device):
     return model, ck, amp_dtype
 
 
+def save_view(d: Path, ref: int, arrays: dict) -> None:
+    tmp = None
+    try:
+        with tempfile.NamedTemporaryFile(mode="wb", dir=d, prefix=f".{ref:08d}.",
+                                         suffix=".npz.part", delete=False) as fh:
+            tmp = Path(fh.name)
+            np.savez_compressed(fh, **arrays)
+        tmp.replace(d / f"{ref:08d}.npz")
+    finally:
+        if tmp is not None:
+            tmp.unlink(missing_ok=True)
+
+
 @torch.no_grad()
 def infer(args, scenes) -> dict:
     device = torch.device(args.device if torch.cuda.is_available() else "cpu")
     model, ck, amp_dtype = build_model(args, device)
     use_amp = device.type == "cuda"
     out_root = Path(args.out)
+    perf = PerfRecorder(out_root / "perf", {"views": args.num_views})
+    savers = ThreadPoolExecutor(max(args.save_workers, 1))
     report = {}
     for scene in scenes:
         ds = MoATnTScene(args.tt_root, scene, nviews=args.num_views, resize_scale=args.resize_scale,
@@ -135,45 +154,43 @@ def infer(args, scenes) -> dict:
         print(f"[tnt] {scene}: {len(ds)} refs, {len(ds) - len(todo)} cached, {len(todo)} to run, "
               f"{args.num_views} views, DA3 {'online' if model.da3_sva is not None else 'cache'} "
               f"process_res={da3_res}", flush=True)
-        t0, gok = time.time(), []
+        t0, gok, pending = time.time(), [], []
         loader = DataLoader(torch.utils.data.Subset(ds, todo), batch_size=1, shuffle=False,
                             num_workers=args.num_workers, collate_fn=collate, pin_memory=True)
         for k, batch in enumerate(loader):
             ref = int(batch["ref_view"][0])
             batch = {n: (v.to(device, non_blocking=True) if isinstance(v, torch.Tensor) else v)
                      for n, v in batch.items()}
-            with torch.autocast(device_type=device.type, dtype=amp_dtype, enabled=use_amp):
+            with perf.measure() as m, torch.autocast(device_type=device.type, dtype=amp_dtype, enabled=use_amp):
                 out = model(batch)
             pred = out["depth_full"].float()
+            perf.log(scene, ref, *pred.shape[-2:], m)
             if not torch.isfinite(pred).any():
                 raise SystemExit(f"{scene} ref {ref}: depth entirely non-finite")
             if "moa2" in out:
                 gok.append(float(out["moa2"].global_ok.float().mean()))
-            tmp = None
-            try:
-                with tempfile.NamedTemporaryFile(mode="wb", dir=d, prefix=f".{ref:08d}.",
-                                                 suffix=".npz.part", delete=False) as fh:
-                    tmp = Path(fh.name)
-                    np.savez_compressed(
-                        fh, depth=pred[0].cpu().numpy(),
-                        conf=cascade_confidence(out, args.conf_window)[0].cpu().numpy().astype(np.float32),
-                        conf_last=last_stage_confidence(out)[0].cpu().numpy().astype(np.float32),
-                        **refine_confidence(out),
-                        K=batch["intrinsics"][0, 0].float().cpu().numpy(),
-                        E=batch["extrinsics"][0, 0].float().cpu().numpy(),
-                        image=batch["images"][0, 0].permute(1, 2, 0).clamp(0, 255).to(torch.uint8).cpu().numpy(),
-                        src_views=batch["src_views"][0].cpu().numpy().astype(np.int64))
-                tmp.replace(d / f"{ref:08d}.npz")
-            finally:
-                if tmp is not None:
-                    tmp.unlink(missing_ok=True)
+            pending.append(savers.submit(save_view, d, ref, dict(
+                depth=pred[0].cpu().numpy(),
+                conf=cascade_confidence(out, args.conf_window)[0].cpu().numpy().astype(np.float32),
+                conf_last=last_stage_confidence(out)[0].cpu().numpy().astype(np.float32),
+                **refine_confidence(out),
+                K=batch["intrinsics"][0, 0].float().cpu().numpy(),
+                E=batch["extrinsics"][0, 0].float().cpu().numpy(),
+                image=batch["images"][0, 0].permute(1, 2, 0).clamp(0, 255).to(torch.uint8).cpu().numpy(),
+                src_views=batch["src_views"][0].cpu().numpy().astype(np.int64))))
+            while len(pending) > 2 * max(args.save_workers, 1):      # bounded: ~45 MB per queued view
+                pending.pop(0).result()
             del out, pred, batch                 # 下一张 forward 前释放 (lape_s2 峰值)
             if (k + 1) % 25 == 0 or k + 1 == len(todo):
                 dt = time.time() - t0
-                print(f"[tnt] {scene} {k + 1}/{len(todo)}  {dt / (k + 1):.2f}s/view  "
-                      f"peak {torch.cuda.max_memory_allocated() / 2**30 if use_amp else 0:.1f}G", flush=True)
+                print(f"[tnt] {scene} {k + 1}/{len(todo)}  {dt / (k + 1):.2f}s/view (forward {m['forward_s']:.2f}s)  "
+                      f"peak {m.get('alloc_gib', 0):.1f}G / reserved {m.get('reserved_gib', 0):.1f}G", flush=True)
+        for f in pending:
+            f.result()
         report[scene] = {"refs": len(ds), "inferred": len(todo), "da3_process_res": da3_res,
                          "moa2_global_ok": float(np.mean(gok)) if gok else None}
+    savers.shutdown()
+    summarize(perf.root)
     manifest = {
         "timestamp": datetime.datetime.now().astimezone().isoformat(),
         "checkpoint": {"path": str(Path(args.ckpt).resolve()), "step": ck.get("step"),
@@ -182,6 +199,7 @@ def infer(args, scenes) -> dict:
         "inference": {"num_views": args.num_views, "resize_scale": args.resize_scale,
                       "da3": "online" if model.da3_sva is not None else args.da3_root,
                       "conf_window": args.conf_window, "tt_root": args.tt_root},
+        "params": model_params(model),
         "scenes": report,
     }
     path = out_root / "run_manifest.json"
@@ -216,21 +234,20 @@ def fuse(args, scenes) -> None:
     print(f"[fuse] {len(jobs)} scenes, filter={args.filter} conf>{args.conf} ({args.conf_key}) "
           f"keep_ref>{args.conf_keep_ref} -> {ply_dir}",
           flush=True)
-    results = []
+    mpath = ply_dir / "fusion_manifest.json"
+    rows = {r["scan"]: r for r in json.loads(mpath.read_text()).get("scenes", [])} if mpath.is_file() else {}
     with ProcessPoolExecutor(max_workers=max(args.workers, 1)) as ex:
         for r in ex.map(_fuse_one, jobs):
-            results.append(r)
+            rows[r["scan"]] = r
             print(f"[fuse] {r['scan']}: {r['points']:,} pts  photo/geo/final={r['photo']:.3f}/"
                   f"{r['geo']:.3f}/{r['final']:.3f}  {r['seconds']}s", flush=True)
-    mpath = ply_dir / "fusion_manifest.json"
-    old = json.loads(mpath.read_text()).get("scenes", []) if mpath.is_file() else []
-    done = {r["scan"] for r in results}
-    mpath.write_text(json.dumps({
-        "timestamp": datetime.datetime.now().astimezone().isoformat(),
-        "depth_cache": str(out_root.resolve()),
-        "fusion": {"method": "monomvsnet_" + args.filter, "conf": args.conf, "conf_key": args.conf_key,
-                   "conf_keep_ref": args.conf_keep_ref, "params": DYNAMIC if args.filter == "dynamic" else FIXED},
-        "scenes": [r for r in old if r.get("scan") not in done] + results}, indent=2))
+            mpath.write_text(json.dumps({            # after every scene: an interrupted job keeps its rows
+                "timestamp": datetime.datetime.now().astimezone().isoformat(),
+                "depth_cache": str(out_root.resolve()),
+                "fusion": {"method": "monomvsnet_" + args.filter, "conf": args.conf, "conf_key": args.conf_key,
+                           "conf_keep_ref": args.conf_keep_ref,
+                           "params": DYNAMIC if args.filter == "dynamic" else FIXED},
+                "scenes": list(rows.values())}, indent=2))
 
 
 def main(argv=None) -> None:
