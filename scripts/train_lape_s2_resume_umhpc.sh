@@ -10,6 +10,7 @@
 #   RUN_NAME=XXX bash scripts/train_lape_s2_resume_umhpc.sh          # run 目录名不同时
 #   RESUME_FROM=log/experiments/MVMDS_LAPE_S2_DTU_E10/model/best.pth bash scripts/train_lape_s2_resume_umhpc.sh
 #                                                                    # 只在 latest.pth 丢失 / 损坏时用
+# ConvGRU 分支的续训: bash scripts/train_gru_resume_umhpc.sh (设好 RESUME_BRANCH / RUN_NAME / JOB_NAME 后调用本脚本)。
 #
 # 原 run 为什么停在 6 个 epoch: 跑满 3 天时限 (71.7 h) 后正常存了 latest.pth, 但自动续投把
 #   WARP_CHANNELS=128,128,128,128 写进 sbatch --export, 被逗号切成 128, 续投作业启动即退出 (可核对第二个作业的 .err: "--warp-channels 需要四个值")。
@@ -33,11 +34,13 @@ ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 cd "$ROOT"
 mkdir -p logs
 
+BRANCH=${RESUME_BRANCH:-lape_s2}         # 不直接读 BRANCH, 免得 shell 里残留的 BRANCH 配错 run
 RUN_NAME=${RUN_NAME:-MVMDS_LAPE_S2_DTU_E10}
 RESUME_FROM=${RESUME_FROM:-}
 EPOCHS=${EPOCHS:-10}                     # 必须与原 run 相同 (10), 否则退火曲线改变
 RESUME_REWARM=${RESUME_REWARM:-1000}     # 只在 checkpoint 不带优化器时生效
 JOB_NAME=${JOB_NAME:-mvmds_lape_s2}
+EXPECT_STEP=${EXPECT_STEP:-~86k}         # 只用于最后的提示
 DRY_RUN=${DRY_RUN:-0}
 MODEL_DIR="log/experiments/$RUN_NAME/model"
 LATEST="$MODEL_DIR/latest.pth"
@@ -53,13 +56,13 @@ SRC=${RESUME_FROM:-$LATEST}
 if [[ ! -f "$SRC" ]]; then
     echo "找不到 $SRC; $MODEL_DIR 里有:" >&2
     ls -la "$MODEL_DIR" >&2 || true
-    echo "没有 latest.pth 时可用 RESUME_FROM=$MODEL_DIR/best.pth (从 step 76000 续, 优化器重新预热)" >&2
+    echo "没有 latest.pth 时可用 RESUME_FROM=$MODEL_DIR/best.pth (从 best 那一步续, 优化器重新预热)" >&2
     exit 2
 fi
 echo "续训起点: $(ls -la "$SRC")"
 
 CMD=(sbatch --parsable --job-name="$JOB_NAME"
-     --export="ALL,FRESH=0,CHAIN=0,BRANCH=lape_s2,RUN_NAME=$RUN_NAME,EPOCHS=$EPOCHS,RESUME_REWARM=$RESUME_REWARM"
+     --export="ALL,FRESH=0,CHAIN=0,BRANCH=$BRANCH,RUN_NAME=$RUN_NAME,EPOCHS=$EPOCHS,RESUME_REWARM=$RESUME_REWARM"
      scripts/train_mvmono_umhpc.sh)
 if [[ "$DRY_RUN" == "1" ]]; then
     echo "DRY_RUN: ${CMD[*]}"
@@ -87,6 +90,6 @@ if ! jid=$("${CMD[@]}" 2>&1); then
     echo "sbatch 失败: $jid" >&2
     exit 1
 fi
-echo "已投递 job=$jid  run=$RUN_NAME  -> logs/${JOB_NAME}_${jid}.out"
-echo "确认接上了: grep -E '\[resume\]|max_steps' logs/${JOB_NAME}_${jid}.out     # 应为 step ~86k, max_steps=135480"
+echo "已投递 job=$jid  branch=$BRANCH  run=$RUN_NAME  -> logs/${JOB_NAME}_${jid}.out"
+echo "确认接上了: grep -E '\[resume\]|max_steps' logs/${JOB_NAME}_${jid}.out     # 应为 step $EXPECT_STEP, max_steps=135480"
 echo "训完测试:   CKPT=$MODEL_DIR/latest.pth RUN_NAME=$RUN_NAME TAG=${RUN_NAME}_final sbatch scripts/test_lape_dtu_umhpc.sh"
