@@ -175,7 +175,9 @@ fi
 
 STOP_FILE=$(mktemp "$PROJECT_DIR/logs/${JOB_NAME}_stop_${SLURM_JOB_ID:-manual}.XXXXXX")
 rm -f "$STOP_FILE"
-trap 'echo "=== 收到超时信号, 请求存档 ==="; touch "$STOP_FILE"' USR1 TERM
+# 分开打印: USR1 = 到时限前 15 分钟; TERM = 被 scancel / 管理员 / 集群策略终止 (原因看 sacct 的 State)
+trap 'echo "=== $(date "+%F %T") 收到 USR1 (接近时限), 请求存档 ==="; touch "$STOP_FILE"' USR1
+trap 'echo "=== $(date "+%F %T") 收到 TERM (作业被外部终止), 请求存档 ==="; touch "$STOP_FILE"' TERM
 python train_blended.py --device cuda:0 "${args[@]}" --stop-file "$STOP_FILE" &
 PID=$!
 set +e

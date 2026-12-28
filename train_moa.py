@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import argparse
 import dataclasses
+import itertools
 import json
 import math
 import os
@@ -184,6 +185,21 @@ class EpochShuffleSampler(torch.utils.data.Sampler):
 
     def __len__(self) -> int:
         return len(self.order)
+
+
+class OffsetSampler(torch.utils.data.Sampler):
+    """``base`` from its ``start``-th index on: a mid-epoch resume asks the workers only for the
+    batches still to be trained. Reading and dropping the ones before it took ~1 h with the GPU at 0%.
+    ``len`` stays the full epoch, so steps_per_epoch does not depend on where a run resumed."""
+
+    def __init__(self, base) -> None:
+        self.base, self.start = base, 0
+
+    def __iter__(self):
+        return itertools.islice(iter(self.base), self.start, None)
+
+    def __len__(self) -> int:
+        return len(self.base)
 
 
 def seed_everything(seed: int, deterministic: bool) -> None:
@@ -720,7 +736,8 @@ def _run(args, config_fn=build_config, datasets_fn=build_datasets) -> None:
     gen = torch.Generator()
     gen.manual_seed(t.seed + rank())
     worker_context = {"multiprocessing_context": "spawn"} if world_size() > 1 and t.num_workers > 0 else {}
-    loader = DataLoader(train_ds, batch_size=t.batch_size, sampler=sampler, num_workers=t.num_workers,
+    feed = OffsetSampler(sampler)
+    loader = DataLoader(train_ds, batch_size=t.batch_size, sampler=feed, num_workers=t.num_workers,
                         collate_fn=collate, worker_init_fn=worker_init, generator=gen,
                         pin_memory=True, drop_last=True, persistent_workers=False, **worker_context)
     val_loader = DataLoader(val_ds, batch_size=t.val_batch_size,
@@ -864,10 +881,11 @@ def _run(args, config_fn=build_config, datasets_fn=build_datasets) -> None:
         order = sampler.global_order() if isinstance(sampler, ShardedEpochSampler) else list(sampler)
         train_ds.reset_scale_plan(order, t.batch_size * world_size())
         if skip:
-            print(f"[resume] skipping the first {skip} batches of epoch {epoch}")
-        for i, batch in enumerate(loader):
-            if i < skip:
-                continue
+            print(f"[resume] epoch {epoch} continues at batch {skip}/{steps_per_epoch} (earlier ones are not loaded)")
+        # the scale plan above covers the whole epoch and samples are seeded by (epoch, index),
+        # so batch i is the same one an uninterrupted epoch would have trained on
+        feed.start = skip * t.batch_size
+        for i, batch in enumerate(loader, start=skip):
             if step >= max_steps:
                 break
             batch = {k: (v.to(device, non_blocking=True) if isinstance(v, torch.Tensor) else v)

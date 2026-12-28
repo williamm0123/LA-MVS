@@ -34,6 +34,41 @@ def test_sharded_batches_cover_unique_samples_and_share_scales():
         previous = orders
 
 
+class _IndexDataset(Dataset):
+    """Returns its own index and records which ones were actually loaded."""
+    def __init__(self, n):
+        self.n, self.loaded = n, []
+
+    def __len__(self):
+        return self.n
+
+    def __getitem__(self, idx):
+        self.loaded.append(idx)
+        return idx
+
+
+@pytest.mark.parametrize('ranks', [1, 2])
+def test_mid_epoch_resume_loads_only_the_remaining_batches(ranks):
+    for r in range(ranks):
+        base = train.EpochShuffleSampler(27, 7)
+        if ranks > 1:
+            base = train.ShardedEpochSampler(base, 2, r, ranks)
+        base.set_epoch(3)
+        ds, feed = _IndexDataset(27), train.OffsetSampler(base)
+        loader = DataLoader(ds, batch_size=2, sampler=feed, drop_last=True)
+        full, n = [b.tolist() for b in loader], len(loader)
+        assert len(full) == n
+        for skip in (0, 1, n - 1):
+            ds.loaded.clear()
+            feed.start = skip * 2
+            assert [b.tolist() for b in loader] == full[skip:]
+            assert len(loader) == n                               # steps_per_epoch unchanged
+            assert not set(ds.loaded) & {i for b in full[:skip] for i in b}
+        feed.start = 0                                            # the next epoch is a full one
+        base.set_epoch(4)
+        assert len(list(loader)) == n
+
+
 class SyntheticDataset(Dataset):
     def __init__(self, cfg, count):
         self.cfg, self.count = cfg, count
