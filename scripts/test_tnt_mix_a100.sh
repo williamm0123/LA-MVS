@@ -18,16 +18,18 @@
 #   cd /scr/user/qinglong/projects/lapemvs && git pull && mkdir -p logs
 #   sbatch scripts/test_tnt_mix_a100.sh
 #
-# 与训练一致: 同型号 GPU、同一 conda 环境、checkpoint 里的网络结构快照和 bf16 autocast、原始前向 (整幅
-#   1920x1080, 不切块不降分辨率)。开跑前比对 models/ base/ utils/geometry.py 与 checkpoint 记录的训练
+# 与训练一致: 同型号 GPU、同一 conda 环境、checkpoint 里的网络结构快照和 bf16 autocast、原始前向
+#   (不切块)。开跑前比对 models/ base/ utils/geometry.py 与 checkpoint 记录的训练
 #   commit, 有改动就退出 (确认无妨时加 ALLOW_CODE_DRIFT=1)。
 # 视角与 MonoMVSNet 相同: NUM_VIEWS=21, 源视角按 lists/tanksandtemples/new_pair 的顺序取前 20 个。该文件每张图
-#   只列 19 个, 所以实际是 1 + 19 = 20 个视角 (不重复凑数)。A100 上估计每张 5-6 秒, 全部约 6-7 小时, 显存约 62-66 GB。
-#   旧设置 (7 视角, pair.txt): NUM_VIEWS=7 PAIR_ROOT= sbatch ...
+#   只列 19 个, 所以实际是 1 + 19 = 20 个视角 (不重复凑数)。
+# 图像尺寸也与 MonoMVSNet 相同 (MONO_SIZE=1): Panther / Playground / Courtroom 缩到 1216x640, 其余上下各裁 28 行 (1024 高)。
+# A100 上估计显存 59-63 GB, 全部约 5-6 小时。
+#   旧设置 (7 视角, pair.txt, 全分辨率): NUM_VIEWS=7 PAIR_ROOT= MONO_SIZE=0 sbatch ...
 #
 # 步骤: 1 检查 GPU / 权重 / 14 个场景的数据和 .log 位姿  2 推理
 #
-# 输出 $OUT = log/tnt/<run>_step<步数>_v21_newpair_r1.0/
+# 输出 $OUT = log/tnt/<run>_step<步数>_v21_newpair_monosize/
 #   ckpt.pth                       本次用的权重副本 (训练还在写 latest.pth 也不会混用两个版本)
 #   depth/<split>/<Scene>/*.npz    逐视角深度 (全部场景约 130 GB, 打分后可删)
 #   perf_summary.{json,csv}        每场景前向耗时 / 峰值显存; perf/*.jsonl 是逐视角原始记录
@@ -35,7 +37,7 @@
 # 推理完成后: OUT=<上面的目录> sbatch scripts/fuse_tnt_monomvsnet_umhpc.sh
 #
 # 中断续跑: 原样重投, 已有的 NPZ 会跳过。若期间 latest.pth 又更新了, 用 OUT 指回旧目录,
-#   会改用里面的 ckpt.pth:  OUT=log/tnt/xxx_step107658_v21_newpair_r1.0 sbatch scripts/test_tnt_mix_a100.sh
+#   会改用里面的 ckpt.pth:  OUT=log/tnt/xxx_step107658_v21_newpair_monosize sbatch scripts/test_tnt_mix_a100.sh
 # 子集:  SCENES="intermediate/Family advanced/Temple" sbatch scripts/test_tnt_mix_a100.sh
 # =============================================================================
 
@@ -52,6 +54,7 @@ TAG=${TAG:-$(basename "$(dirname "$(dirname "$CKPT")")")}
 SCENES=${SCENES:-}                       # 空 = 官方 14 个场景
 NUM_VIEWS=${NUM_VIEWS:-21}
 PAIR_ROOT=${PAIR_ROOT-lists/tanksandtemples/new_pair}      # 置空 = 用数据集自带的 pair.txt
+MONO_SIZE=${MONO_SIZE:-1}                 # 1 = MonoMVSNet 的图像尺寸; 0 = 原图 x RESIZE
 RESIZE=${RESIZE:-1.0}
 NUM_WORKERS=${NUM_WORKERS:-6}
 SAVE_WORKERS=${SAVE_WORKERS:-6}
@@ -89,12 +92,14 @@ git = ck.get("git") or {}
 print(int(ck["step"]), int(ck.get("max_steps") or 0), git.get("commit") or "unknown", git.get("dirty"))
 PY
 ) || { echo "读取权重失败: $CKPT" >&2; exit 2; }
-OUT=${OUT:-log/tnt/${TAG}_step${STEP}_v${NUM_VIEWS}${PAIR_ROOT:+_newpair}_r${RESIZE}}
+SIZE_ARGS=(--resize-scale "$RESIZE"); SIZE=r$RESIZE
+[[ "$MONO_SIZE" == "1" ]] && { SIZE_ARGS=(--mono-size); SIZE=monosize; }
+OUT=${OUT:-log/tnt/${TAG}_step${STEP}_v${NUM_VIEWS}${PAIR_ROOT:+_newpair}_$SIZE}
 
 echo "=================================================================="
 echo " T&T  job=${SLURM_JOB_ID:-manual}  host=$(hostname)  git=$(git rev-parse --short=12 HEAD 2>/dev/null || echo unknown)"
 echo " ckpt=$CKPT  step=$STEP"
-echo " tnt=$TNT_ROOT  scenes=${SCENES:-全部 14 个}  views=$NUM_VIEWS  pair=${PAIR_ROOT:-pair.txt}  resize=$RESIZE"
+echo " tnt=$TNT_ROOT  scenes=${SCENES:-全部 14 个}  views=$NUM_VIEWS  pair=${PAIR_ROOT:-pair.txt}  size=$SIZE"
 echo " out=$OUT"
 echo "=================================================================="
 echo "=== 权重: step $STEP/$MAX_STEPS, 训练 commit $TRAIN_COMMIT (dirty=$TRAIN_DIRTY) ==="
@@ -134,7 +139,7 @@ if [[ ! -f "$OUT/ckpt.pth" ]]; then
     cp "$CKPT" "$OUT/ckpt.pth.part" && mv "$OUT/ckpt.pth.part" "$OUT/ckpt.pth"
 fi
 python test_tt_moa.py --phase infer --profile "$UPRMVS_PROFILE" --ckpt "$OUT/ckpt.pth" \
-    --tt-root "$TNT_ROOT" --out "$OUT" --num-views "$NUM_VIEWS" ${PAIR_ROOT:+--pair-root "$PAIR_ROOT"} --resize-scale "$RESIZE" \
+    --tt-root "$TNT_ROOT" --out "$OUT" --num-views "$NUM_VIEWS" ${PAIR_ROOT:+--pair-root "$PAIR_ROOT"} "${SIZE_ARGS[@]}" \
     --num-workers "$NUM_WORKERS" --save-workers "$SAVE_WORKERS" ${SCENE_ARGS[@]+"${SCENE_ARGS[@]}"}
 echo "=== 推理完成, 前向耗时与峰值显存 ==="
 cat "$OUT/perf_summary.csv"

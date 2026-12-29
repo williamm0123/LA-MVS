@@ -68,6 +68,7 @@ def parse_args(argv=None):
     p.add_argument("--pair-root", default=None,
                    help="take the sources from <pair-root>/<split>/<Scene>/new_pair.txt instead of pair.txt")
     p.add_argument("--resize-scale", type=float, default=1.0)
+    p.add_argument("--mono-size", action="store_true", help="MonoMVSNet's input size (data/tnt_moa.py)")
     p.add_argument("--max-refs", type=int, default=0)
     p.add_argument("--num-workers", type=int, default=4)
     p.add_argument("--da3-root", default=str(REPO / "log/da3_cache_tnt"),
@@ -151,11 +152,16 @@ def infer(args, scenes) -> dict:
     for scene in scenes:
         ds = MoATnTScene(args.tt_root, scene, nviews=args.num_views, resize_scale=args.resize_scale,
                          da3_root=args.da3_root if model.needs_mono_cache else None, max_refs=args.max_refs,
-                         pair_root=args.pair_root)
+                         pair_root=args.pair_root, mono_size=args.mono_size)
         d = out_root / "depth" / scene
         d.mkdir(parents=True, exist_ok=True)
         todo = [i for i, (ref, _) in enumerate(ds.metas)
                 if not (args.skip_existing and valid_depth_cache(d / f"{ref:08d}.npz"))]
+        cached = next((f for f in sorted(d.glob("*.npz")) if valid_depth_cache(f)), None)
+        if args.skip_existing and cached is not None:
+            with np.load(cached) as z:
+                if z["depth"].shape != ds.image_hw():
+                    raise SystemExit(f"{d} holds {z['depth'].shape} depth, this run is {ds.image_hw()}: use another --out")
         da3_res = model.da3_process_res if model.da3_sva is not None else ds.da3_process_res
         print(f"[tnt] {scene}: {len(ds)} refs, {len(ds) - len(todo)} cached, {len(todo)} to run, "
               f"{1 + min(args.num_views - 1, max(len(s) for _, s in ds.metas))} views ({ds.pair_file}), DA3 {'online' if model.da3_sva is not None else 'cache'} "
@@ -202,7 +208,8 @@ def infer(args, scenes) -> dict:
         "checkpoint": {"path": str(Path(args.ckpt).resolve()), "step": ck.get("step"),
                        "arch": ck.get("arch"), "git": ck.get("git")},
         "code_git": git_state(),
-        "inference": {"num_views": args.num_views, "pair_root": args.pair_root, "resize_scale": args.resize_scale,
+        "inference": {"num_views": args.num_views, "pair_root": args.pair_root,
+                      "mono_size": args.mono_size, "resize_scale": args.resize_scale,
                       "da3": "online" if model.da3_sva is not None else args.da3_root,
                       "conf_window": args.conf_window, "tt_root": args.tt_root},
         "params": model_params(model),
