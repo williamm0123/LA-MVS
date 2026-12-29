@@ -21,8 +21,8 @@
 # 与训练一致: 同型号 GPU、同一 conda 环境、checkpoint 里的网络结构快照和 bf16 autocast、原始前向
 #   (不切块)。开跑前比对 models/ base/ utils/geometry.py 与 checkpoint 记录的训练
 #   commit, 有改动就退出 (确认无妨时加 ALLOW_CODE_DRIFT=1)。
-# 视角与 MonoMVSNet 相同: NUM_VIEWS=21, 源视角按 lists/tanksandtemples/new_pair 的顺序取前 20 个。该文件每张图
-#   只列 19 个, 所以实际是 1 + 19 = 20 个视角 (不重复凑数)。
+# 视角与 MonoMVSNet 相同: NUM_VIEWS=21, 源视角按 $TNT_ROOT/new_pair/<split>/<Scene>/new_pair.txt 的顺序取前
+#   20 个。该文件每张图只列 19 个, 所以实际是 1 + 19 = 20 个视角 (不重复凑数)。
 # 图像尺寸也与 MonoMVSNet 相同 (MONO_SIZE=1): Panther / Playground / Courtroom 缩到 1216x640, 其余上下各裁 28 行 (1024 高)。
 # A100 上估计显存 59-63 GB, 全部约 5-6 小时。
 #   旧设置 (7 视角, pair.txt, 全分辨率): NUM_VIEWS=7 PAIR_ROOT= MONO_SIZE=0 sbatch ...
@@ -53,7 +53,7 @@ TNT_ROOT=${TNT_ROOT:-/scr/user/qinglong/dataset/TanksandTemples}
 TAG=${TAG:-$(basename "$(dirname "$(dirname "$CKPT")")")}
 SCENES=${SCENES:-}                       # 空 = 官方 14 个场景
 NUM_VIEWS=${NUM_VIEWS:-21}
-PAIR_ROOT=${PAIR_ROOT-lists/tanksandtemples/new_pair}      # 置空 = 用数据集自带的 pair.txt
+PAIR_ROOT=${PAIR_ROOT-$TNT_ROOT/new_pair}      # 置空 = 用数据集自带的 pair.txt
 MONO_SIZE=${MONO_SIZE:-1}                 # 1 = MonoMVSNet 的图像尺寸; 0 = 原图 x RESIZE
 RESIZE=${RESIZE:-1.0}
 NUM_WORKERS=${NUM_WORKERS:-6}
@@ -80,8 +80,16 @@ SCENE_ARGS=()
 
 [[ -n "$OUT" && -f "$OUT/ckpt.pth" ]] && CKPT=$OUT/ckpt.pth
 [[ -f "$CKPT" ]] || { echo "权重不存在: $CKPT (MODEL_DIR=... 或 CKPT=... 指定)" >&2; exit 2; }
-[[ -z "$PAIR_ROOT" || -f "$PAIR_ROOT/advanced/Temple/new_pair.txt" ]] || { echo "没有 new_pair.txt: $PAIR_ROOT" >&2; exit 2; }
 [[ -d "$TNT_ROOT" ]] || { echo "TNT_ROOT 不存在: $TNT_ROOT (TNT_ROOT=... 指定)" >&2; exit 2; }
+
+# 每个场景的 new_pair.txt 都要在, 缺一个就不开跑
+ALL14="intermediate/Family intermediate/Francis intermediate/Horse intermediate/Lighthouse intermediate/M60 intermediate/Panther
+intermediate/Playground intermediate/Train advanced/Auditorium advanced/Ballroom advanced/Courtroom advanced/Museum advanced/Palace advanced/Temple"
+if [[ -n "$PAIR_ROOT" ]]; then
+    for s in ${SCENES:-$ALL14}; do
+        [[ -f "$PAIR_ROOT/$s/new_pair.txt" ]] || { echo "缺少 $PAIR_ROOT/$s/new_pair.txt (PAIR_ROOT=... 指定)" >&2; exit 2; }
+    done
+fi
 
 read -r STEP MAX_STEPS TRAIN_COMMIT TRAIN_DIRTY < <(python - "$CKPT" <<'PY'
 import sys, torch

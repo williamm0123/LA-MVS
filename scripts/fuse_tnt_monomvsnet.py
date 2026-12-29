@@ -207,8 +207,7 @@ def main() -> None:
     p.add_argument("--depth-root", required=True, help="has <split>/<Scene>/<view>.npz")
     p.add_argument("--tt-root", required=True)
     p.add_argument("--out", required=True)
-    p.add_argument("--pair-root", default=str(REPO / "lists/tanksandtemples/new_pair"),
-                   help="has <split>/<Scene>/new_pair.txt")
+    p.add_argument("--pair-root", default=None, help="has <split>/<Scene>/new_pair.txt (default: <tt-root>/new_pair)")
     p.add_argument("--lighthouse-conf", choices=["conf", "conf_last"], default="conf")
     p.add_argument("--scenes", nargs="*", default=None, help="split/Scene (default: the 14 test scenes)")
     p.add_argument("--workers", type=int, default=8, help="processes; see the RSS note in the sbatch script")
@@ -217,6 +216,7 @@ def main() -> None:
     p.add_argument("--overwrite", action="store_true", help="fuse again scenes that already have a PLY")
     a = p.parse_args()
     scenes = a.scenes or [f"{k}/{s}" for k, v in SCENES.items() for s in v]
+    a.pair_root = a.pair_root or str(Path(a.tt_root) / "new_pair")
     out = Path(a.out)
     (out / "ply").mkdir(parents=True, exist_ok=True)
     mpath = out / "ply" / "fusion_manifest.json"

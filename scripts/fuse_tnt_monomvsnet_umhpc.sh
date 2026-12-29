@@ -16,7 +16,7 @@
 #   cd /scr/user/qinglong/projects/lapemvs && git pull && mkdir -p logs
 #   sbatch scripts/fuse_tnt_monomvsnet_umhpc.sh
 #
-# 源视角: lists/tanksandtemples/new_pair (MonoMVSNet 用的 new_pair.txt, 每张图 19 个源视角), 随仓库一起拉取。
+# 源视角: $TNT_ROOT/new_pair/<split>/<Scene>/new_pair.txt (MonoMVSNet 用的列表, 每张图 19 个源视角)。
 # 置信度: 缓存里的四级乘积 conf + MonoMVSNet 的逐场景阈值。原版 Lighthouse 只用第 4 级 > 0.8, 我们的网络约
 #   0.1% 的像素能过, 点云会接近空, 所以默认也用 conf; 要严格照原版: LIGHTHOUSE_CONF=conf_last FUSE_DIR=... sbatch ...
 # 输出: $OUT/fuse_monomvsnet/submission/   14 个 <Scene>.ply + <Scene>.log
@@ -33,11 +33,18 @@ cd "$PROJECT_DIR"
 OUT=${OUT:-log/tnt/MVMDS_LAPE_S2_MIX_E10_step107658_v7_r1.0}
 DEPTH_ROOT=${DEPTH_ROOT:-$OUT/depth}
 TNT_ROOT=${TNT_ROOT:-/scr/user/qinglong/dataset/TanksandTemples}
+PAIR_ROOT=${PAIR_ROOT:-$TNT_ROOT/new_pair}
 SCENES=${SCENES:-}                       # 空 = 官方 14 个场景
 WORKERS=${WORKERS:-${SLURM_CPUS_PER_TASK:-16}}
 
 [[ -d "$DEPTH_ROOT" ]] || { echo "深度缓存不存在: $DEPTH_ROOT (OUT=... 指定)" >&2; exit 2; }
 [[ -d "$TNT_ROOT" ]] || { echo "TNT_ROOT 不存在: $TNT_ROOT (TNT_ROOT=... 指定)" >&2; exit 2; }
+# 每个场景的 new_pair.txt 都要在, 缺一个就不开跑
+ALL14="intermediate/Family intermediate/Francis intermediate/Horse intermediate/Lighthouse intermediate/M60 intermediate/Panther
+intermediate/Playground intermediate/Train advanced/Auditorium advanced/Ballroom advanced/Courtroom advanced/Museum advanced/Palace advanced/Temple"
+for s in ${SCENES:-$ALL14}; do
+    [[ -f "$PAIR_ROOT/$s/new_pair.txt" ]] || { echo "缺少 $PAIR_ROOT/$s/new_pair.txt (PAIR_ROOT=... 指定)" >&2; exit 2; }
+done
 SCENE_ARGS=()
 [[ -n "$SCENES" ]] && read -r -a _s <<< "$SCENES" && SCENE_ARGS=(--scenes "${_s[@]}")
 LIGHTHOUSE_CONF=${LIGHTHOUSE_CONF:-conf}
@@ -51,10 +58,10 @@ export PYTHONPATH="$PROJECT_DIR" PYTHONNOUSERSITE=1 PYTHONUNBUFFERED=1
 export OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1      # 按视角分块并行, 每个进程单线程
 
 echo "=== job=${SLURM_JOB_ID:-manual} host=$(hostname) git=$(git rev-parse --short=12 HEAD 2>/dev/null || echo unknown) workers=$WORKERS"
-echo "=== depth=$DEPTH_ROOT  tnt=$TNT_ROOT  out=$FUSE_DIR"
+echo "=== depth=$DEPTH_ROOT  tnt=$TNT_ROOT  pair=$PAIR_ROOT  out=$FUSE_DIR"
 
 python scripts/fuse_tnt_monomvsnet.py --depth-root "$DEPTH_ROOT" --tt-root "$TNT_ROOT" --out "$FUSE_DIR" \
-    --workers "$WORKERS" --lighthouse-conf "$LIGHTHOUSE_CONF" ${SCENE_ARGS[@]+"${SCENE_ARGS[@]}"}
+    --pair-root "$PAIR_ROOT" --workers "$WORKERS" --lighthouse-conf "$LIGHTHOUSE_CONF" ${SCENE_ARGS[@]+"${SCENE_ARGS[@]}"}
 python scripts/tnt_submission.py pack --tt-root "$TNT_ROOT" --ply-dir "$FUSE_DIR/ply" \
     --out "$FUSE_DIR/submission" ${SCENE_ARGS[@]+"${SCENE_ARGS[@]}"}
 echo "=== 完成: 提交文件夹 $(realpath "$FUSE_DIR/submission") ==="
