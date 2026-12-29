@@ -32,7 +32,6 @@ import argparse
 import dataclasses
 import datetime
 import json
-import tempfile
 import time
 from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
 from pathlib import Path
@@ -46,7 +45,7 @@ from data.tnt_moa import MoATnTScene
 from models.network_moa import MoAMVSNet
 from scripts.build_da3_cache_mvs import TNT_SCENES
 from test_dtu import DYNAMIC, FIXED, fuse_scan
-from test_moa import cascade_confidence, last_stage_confidence, refine_confidence, valid_depth_cache
+from test_moa import cascade_confidence, last_stage_confidence, refine_confidence, save_view, valid_depth_cache
 from train_moa import collate, git_state, load_checkpoint, load_model_state
 from utils.infer_perf import PerfRecorder, model_params, summarize
 from utils.release_features import release_features
@@ -123,19 +122,6 @@ def build_model(args, device):
     tcfg = ck.get("config", {}).get("train", {})
     amp_dtype = torch.bfloat16 if tcfg.get("amp_dtype", "bf16") == "bf16" else torch.float16
     return model, ck, amp_dtype
-
-
-def save_view(d: Path, ref: int, arrays: dict) -> None:
-    tmp = None
-    try:
-        with tempfile.NamedTemporaryFile(mode="wb", dir=d, prefix=f".{ref:08d}.",
-                                         suffix=".npz.part", delete=False) as fh:
-            tmp = Path(fh.name)
-            np.savez_compressed(fh, **arrays)
-        tmp.replace(d / f"{ref:08d}.npz")
-    finally:
-        if tmp is not None:
-            tmp.unlink(missing_ok=True)
 
 
 @torch.no_grad()

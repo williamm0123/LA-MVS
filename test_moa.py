@@ -10,6 +10,8 @@ the layout test.py produces and points_fusibile.py consumes. The network is
 rebuilt from the architecture snapshot stored in the checkpoint.
 With --skip-existing, structurally complete per-view caches are skipped before
 dataset loading and model inference. Metrics then cover newly inferred views only.
+``<out>/perf/*.jsonl`` and ``<out>/perf_summary.{json,csv}``: per-view forward time and peak GPU
+memory (utils/infer_perf.py; forward only, no I/O).
 """
 from __future__ import annotations
 
@@ -19,6 +21,7 @@ import json
 import tempfile
 import zipfile
 from collections import defaultdict
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import numpy as np
@@ -31,6 +34,7 @@ from models.moa.geometry import depth_to_u, sample_at_feature_pixels
 from models.moa.prior_evidence import bin_edges
 from models.network_moa import MoAMVSNet
 from train_moa import collate, git_state, load_checkpoint, load_model_state, metric_mask
+from utils.infer_perf import PerfRecorder, model_params, summarize
 
 
 def parse_args(argv=None) -> argparse.Namespace:
@@ -80,6 +84,20 @@ def valid_depth_cache(path: Path) -> bool:
                 z.getinfo(name).file_size > 0 for name in _CACHE_MEMBERS)
     except (OSError, zipfile.BadZipFile):
         return False
+
+
+def save_view(d: Path, ref: int, arrays: dict) -> None:
+    """Atomically write one per-view NPZ cache (runs in a saver thread)."""
+    tmp = None
+    try:
+        with tempfile.NamedTemporaryFile(mode="wb", dir=d, prefix=f".{ref:08d}.",
+                                         suffix=".npz.part", delete=False) as fh:
+            tmp = Path(fh.name)
+            np.savez_compressed(fh, **arrays)
+        tmp.replace(d / f"{ref:08d}.npz")
+    finally:
+        if tmp is not None:
+            tmp.unlink(missing_ok=True)
 
 
 def mode_mass(prob: torch.Tensor, window: int, hw) -> torch.Tensor:
@@ -297,14 +315,17 @@ def main(argv=None) -> None:
     meter = ScanMeter()
     moa_stats: dict[str, float] = defaultdict(float)
     win_acc: dict[str, float] = defaultdict(float)
+    perf = PerfRecorder(out_root / "perf", {"views": args.num_views})
+    savers, pending = ThreadPoolExecutor(4), []
     for i, batch in enumerate(loader):
         selected_idx = todo_indices[i]
         scan, _light, ref_view, src_views = ds.metas[selected_idx]
         batch = {k: (v.to(device, non_blocking=True) if isinstance(v, torch.Tensor) else v)
                  for k, v in batch.items()}
-        with torch.autocast(device_type=device.type, dtype=amp_dtype, enabled=use_amp):
+        with perf.measure() as pm, torch.autocast(device_type=device.type, dtype=amp_dtype, enabled=use_amp):
             out = model(batch)
         pred = out["depth_full"].float()
+        perf.log(scan, ref_view, *pred.shape[-2:], pm)
         if i == 0 and not torch.isfinite(pred).any():
             raise SystemExit("first depth map is entirely non-finite — check the checkpoint / amp dtype")
         conf = cascade_confidence(out, args.conf_window)
@@ -322,32 +343,28 @@ def main(argv=None) -> None:
         if args.fuse:
             d = out_root / "depth" / scan
             d.mkdir(parents=True, exist_ok=True)
-            cache_path = d / f"{ref_view:08d}.npz"
-            tmp_path = None
-            try:
-                with tempfile.NamedTemporaryFile(mode="wb", dir=d, prefix=f".{ref_view:08d}.",
-                                                 suffix=".npz.part", delete=False) as tmp:
-                    tmp_path = Path(tmp.name)
-                    np.savez_compressed(
-                        tmp,
-                        depth=pred[0].cpu().numpy().astype(np.float32),
-                        conf=conf[0].cpu().numpy().astype(np.float32),
-                        conf_last=last_stage_confidence(out)[0].cpu().numpy().astype(np.float32),
-                        **refine_confidence(out),
-                        K=batch["intrinsics"][0, 0].float().cpu().numpy(),
-                        E=batch["extrinsics"][0, 0].float().cpu().numpy(),
-                        image=batch["images"][0, 0].permute(1, 2, 0).clamp(0, 255).to(torch.uint8).cpu().numpy(),
-                        src_views=np.asarray(src_views, dtype=np.int64),
-                    )
-                tmp_path.replace(cache_path)
-            finally:
-                if tmp_path is not None:
-                    tmp_path.unlink(missing_ok=True)
+            pending.append(savers.submit(save_view, d, ref_view, dict(
+                depth=pred[0].cpu().numpy().astype(np.float32),
+                conf=conf[0].cpu().numpy().astype(np.float32),
+                conf_last=last_stage_confidence(out)[0].cpu().numpy().astype(np.float32),
+                **refine_confidence(out),
+                K=batch["intrinsics"][0, 0].float().cpu().numpy(),
+                E=batch["extrinsics"][0, 0].float().cpu().numpy(),
+                image=batch["images"][0, 0].permute(1, 2, 0).clamp(0, 255).to(torch.uint8).cpu().numpy(),
+                src_views=np.asarray(src_views, dtype=np.int64))))
+            while len(pending) > 8:                      # bounded queue, ~25 MB per view
+                pending.pop(0).result()
         if (i + 1) % 20 == 0 or i + 1 == len(todo_indices):
             print(f"[test] 新推理 {i + 1}/{len(todo_indices)}，"
-                  f"总进度 {selected_idx + 1}/{selected_views} ({scan} ref {ref_view})", flush=True)
+                  f"总进度 {selected_idx + 1}/{selected_views} ({scan} ref {ref_view})  "
+                  f"前向 {pm['forward_s']:.2f}s 峰值 {pm.get('alloc_gib', 0):.1f}G", flush=True)
         # 下一张 forward 前释放这一张的输出 (~2 GB); 否则 lape_s2 在 16 GB 卡上峰值会溢出
         del out, pred, conf, m, batch
+
+    for f in pending:
+        f.result()
+    savers.shutdown()
+    summarize(perf.root)
 
     n = max(len(todo_indices), 1)
     summary = {"overall": meter.overall(), "per_scan": meter.per_scan(),
@@ -388,6 +405,7 @@ def main(argv=None) -> None:
         "checkpoint": {"path": str(Path(args.ckpt).resolve()), "step": ck.get("step"),
                        "best_metric": ck.get("best_metric"), "arch": ck.get("arch"), "git": ck.get("git")},
         "code_git": git_state(),
+        "params": model_params(model),
         "da3": da3_info,
         "inference": {"split": args.split, "num_views": args.num_views, "resize_scale": args.resize_scale,
                       "full_image": bool(args.full_image), "max_scans": args.max_scans,
