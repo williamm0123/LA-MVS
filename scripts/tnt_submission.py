@@ -127,7 +127,7 @@ def main() -> None:
             if not ply.is_file():
                 raise ValueError(f"no {ply}")
             n, views, want = check_ply(ply), fused.get(name, {}).get("views"), usable_refs(sd)
-            if views != want:
+            if views is None or views < want:        # new_pair.txt gives Temple one view more than pair.txt
                 raise ValueError(f"fused from {views} views, the scene has {want}")
             read_log(sd / f"{name}.log")
             link(ply, Path(a.out) / f"{name}.ply")

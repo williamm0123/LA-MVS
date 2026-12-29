@@ -49,6 +49,7 @@ from test_dtu import DYNAMIC, FIXED, fuse_scan
 from test_moa import cascade_confidence, last_stage_confidence, refine_confidence, valid_depth_cache
 from train_moa import collate, git_state, load_checkpoint, load_model_state
 from utils.infer_perf import PerfRecorder, model_params, summarize
+from utils.release_features import release_features
 
 REPO = Path(__file__).resolve().parent
 MOA1_DEFAULTS = {"global_solver": ("huber",) * 3, "moa_gain": (1.0,) * 3, "edge_snap": (False,) * 3}
@@ -64,6 +65,8 @@ def parse_args(argv=None):
     p.add_argument("--tt-root", default="/scr/user/qinglong/dataset/TankandTemples")
     p.add_argument("--scenes", nargs="*", default=None, help="split/Scene (default: all 14 found)")
     p.add_argument("--num-views", type=int, default=7)
+    p.add_argument("--pair-root", default=None,
+                   help="take the sources from <pair-root>/<split>/<Scene>/new_pair.txt instead of pair.txt")
     p.add_argument("--resize-scale", type=float, default=1.0)
     p.add_argument("--max-refs", type=int, default=0)
     p.add_argument("--num-workers", type=int, default=4)
@@ -138,6 +141,8 @@ def save_view(d: Path, ref: int, arrays: dict) -> None:
 def infer(args, scenes) -> dict:
     device = torch.device(args.device if torch.cuda.is_available() else "cpu")
     model, ck, amp_dtype = build_model(args, device)
+    if model.sva_pathway is not None:
+        release_features(model)                  # same operations and depth, lower memory peak
     use_amp = device.type == "cuda"
     out_root = Path(args.out)
     perf = PerfRecorder(out_root / "perf", {"views": args.num_views})
@@ -145,14 +150,15 @@ def infer(args, scenes) -> dict:
     report = {}
     for scene in scenes:
         ds = MoATnTScene(args.tt_root, scene, nviews=args.num_views, resize_scale=args.resize_scale,
-                         da3_root=args.da3_root if model.needs_mono_cache else None, max_refs=args.max_refs)
+                         da3_root=args.da3_root if model.needs_mono_cache else None, max_refs=args.max_refs,
+                         pair_root=args.pair_root)
         d = out_root / "depth" / scene
         d.mkdir(parents=True, exist_ok=True)
         todo = [i for i, (ref, _) in enumerate(ds.metas)
                 if not (args.skip_existing and valid_depth_cache(d / f"{ref:08d}.npz"))]
         da3_res = model.da3_process_res if model.da3_sva is not None else ds.da3_process_res
         print(f"[tnt] {scene}: {len(ds)} refs, {len(ds) - len(todo)} cached, {len(todo)} to run, "
-              f"{args.num_views} views, DA3 {'online' if model.da3_sva is not None else 'cache'} "
+              f"{1 + min(args.num_views - 1, max(len(s) for _, s in ds.metas))} views ({ds.pair_file}), DA3 {'online' if model.da3_sva is not None else 'cache'} "
               f"process_res={da3_res}", flush=True)
         t0, gok, pending = time.time(), [], []
         loader = DataLoader(torch.utils.data.Subset(ds, todo), batch_size=1, shuffle=False,
@@ -196,7 +202,7 @@ def infer(args, scenes) -> dict:
         "checkpoint": {"path": str(Path(args.ckpt).resolve()), "step": ck.get("step"),
                        "arch": ck.get("arch"), "git": ck.get("git")},
         "code_git": git_state(),
-        "inference": {"num_views": args.num_views, "resize_scale": args.resize_scale,
+        "inference": {"num_views": args.num_views, "pair_root": args.pair_root, "resize_scale": args.resize_scale,
                       "da3": "online" if model.da3_sva is not None else args.da3_root,
                       "conf_window": args.conf_window, "tt_root": args.tt_root},
         "params": model_params(model),

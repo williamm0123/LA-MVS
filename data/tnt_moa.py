@@ -2,7 +2,7 @@
 
     <root>/<split>/<Scene>/images/{view:08d}.jpg
     <root>/<split>/<Scene>/cams_1/{view:08d}_cam.txt     (line 12 = depth_min depth_max)
-    <root>/<split>/<Scene>/pair.txt
+    <root>/<split>/<Scene>/pair.txt          (or <pair_root>/<split>/<Scene>/new_pair.txt)
 
 Line 12 of the T&T cameras is (min, MAX), not DTU's (min, INTERVAL): read_cam
 branches on the field count. The frame is resized by ``resize_scale`` and then
@@ -27,15 +27,16 @@ STRIDE = 8
 
 class MoATnTScene(Dataset):
     def __init__(self, root, scene: str, nviews: int = 5, resize_scale: float = 1.0,
-                 da3_root=None, max_refs: int = 0, fusion_src_views: int = 10) -> None:
+                 da3_root=None, max_refs: int = 0, fusion_src_views: int = 10, pair_root=None) -> None:
         self.scene = scene                              # "<split>/<Scene>"
         self.dir = Path(root) / scene
         self.nviews, self.resize_scale = int(nviews), float(resize_scale)
         self.da3_dir = Path(da3_root) / scene if da3_root is not None else None
         self.fusion_src_views = int(fusion_src_views)
         have = {int(f.stem) for f in (self.dir / "images").glob("*.jpg") if f.stem.isdigit()}
+        self.pair_file = (Path(pair_root) / scene / "new_pair.txt") if pair_root else self.dir / "pair.txt"
         self.metas = []
-        for ref, srcs in read_pair(self.dir / "pair.txt"):
+        for ref, srcs in read_pair(self.pair_file):
             srcs = [s for s in srcs if s in have]
             if ref in have and srcs:
                 self.metas.append((ref, srcs))
@@ -81,8 +82,10 @@ class MoATnTScene(Dataset):
     def __getitem__(self, idx: int) -> dict:
         ref, srcs = self.metas[idx]
         views = [ref] + srcs[: self.nviews - 1]
-        # fewer sources than nviews-1: repeat the best one (same rule as BlendedMVS)
-        views += [srcs[0]] * (self.nviews - len(views))
+        # new_pair.txt: as MonoMVSNet's datasets/tanks.py, only the sources listed (19, so nviews=21 is
+        # 20 views). pair.txt has views with a single source: repeat the best one, as for BlendedMVS.
+        if self.pair_file.name == "pair.txt":
+            views += [srcs[0]] * (self.nviews - len(views))
         imgs, Ks, Es = [], [], []
         dmin = dmax = hw0 = None
         for i, v in enumerate(views):

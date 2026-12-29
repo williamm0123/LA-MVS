@@ -15,8 +15,8 @@ which are the upstream files (commit 0485818) byte for byte. This file only supp
   - one memory fix: the two ``np.array([tuple(v) ...])`` lines are vectorised (same f4 / u1 casts).
 
 Pairs: new_pair.txt (19 sources per view, the first 10 are pair.txt's), as in MonoMVSNet. A view that
-pair.txt gives no source was never inferred, so it is left out (one view, in Temple); any other
-view missing from the cache is an error.
+pair.txt gives no source (Temple 99) is missing from depth inferred with pair.txt, and is then left
+out; any other view missing from the cache is an error.
 
 Confidence is the one part that cannot be MonoMVSNet's: its thresholds were set for its own network.
 Its definition (product of the four stage maxima) lets 0-2 % of our Intermediate pixels through (two views per scene, half resolution),
