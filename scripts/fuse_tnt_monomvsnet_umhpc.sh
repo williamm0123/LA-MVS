@@ -30,7 +30,7 @@ PROJECT_DIR=${PROJECT_DIR:-${SLURM_SUBMIT_DIR:-$(cd "$(dirname "${BASH_SOURCE[0]
 [[ -f "$PROJECT_DIR/scripts/fuse_tnt_monomvsnet.py" ]] || { echo "PROJECT_DIR=$PROJECT_DIR 不是仓库根目录 (在仓库根目录下 sbatch)" >&2; exit 2; }
 cd "$PROJECT_DIR"
 
-OUT=${OUT:-log/tnt/MVMDS_LAPE_S2_MIX_E10_step107658_v7_r1.0}
+OUT=${OUT:-log/tnt/MVMDS_LAPE_S2_MIX_E10_best_step135232_v21_newpair_monosize}
 DEPTH_ROOT=${DEPTH_ROOT:-$OUT/depth}
 TNT_ROOT=${TNT_ROOT:-/scr/user/qinglong/dataset/TanksandTemples}
 PAIR_ROOT=${PAIR_ROOT:-$TNT_ROOT/new_pair}

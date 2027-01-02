@@ -233,7 +233,10 @@ def main() -> None:
         try:
             n, skip = check_scene(split, depth_dir, pair_dir, Path(a.tt_root) / s)
             todo.append((split, scene, depth_dir, pair_dir, n, skip, ckey))
-            print(f"[mono-fuse] {s:24s} {n} views, confidence = {ckey}"
+            lim = {t: v[scene] for t, v in upstream(split).items() if t in TABLES}
+            print(f"[mono-fuse] {s:24s} {n} views, {ckey} > {lim['conf_all']}, "
+                  f"dist < i x {lim['dist_all']:g}, rel < i / {1 / lim['rel_diff_all']:.0f}, "
+                  f"i from {lim['s_all']}, fusion_view {lim['fusion_view']}"
                   + (f", without never-inferred views {sorted(skip)}" if skip else ""))
         except (OSError, ValueError) as e:
             bad.append(s)

@@ -17,7 +17,7 @@
 #
 #   cd /scr/user/qinglong/projects/lapemvs && git pull && mkdir -p logs
 #   sbatch scripts/test_tnt_mix_a100.sh
-#   训满 (169,040 步) 的权重用投递器: bash scripts/test_tnt_mix_full_umhpc.sh
+#   训完后的 best.pth (135,232 步) 用投递器: bash scripts/test_tnt_mix_full_umhpc.sh
 #
 # 与训练一致: 同型号 GPU、同一 conda 环境、checkpoint 里的网络结构快照和 bf16 autocast、原始前向
 #   (不切块)。开跑前比对 models/ base/ utils/geometry.py 与 checkpoint 记录的训练
@@ -112,8 +112,9 @@ echo " tnt=$TNT_ROOT  scenes=${SCENES:-全部 14 个}  views=$NUM_VIEWS  pair=${
 echo " out=$OUT"
 echo "=================================================================="
 echo "=== 权重: step $STEP/$MAX_STEPS, 训练 commit $TRAIN_COMMIT (dirty=$TRAIN_DIRTY) ==="
-if (( STEP < MAX_STEPS )); then
-    [[ "${REQUIRE_TRAIN_DONE:-0}" != "1" ]] || { echo "权重没训完 (step $STEP < $MAX_STEPS), 不开始推理: $CKPT" >&2; exit 2; }
+if [[ -n "${EXPECT_STEP:-}" ]]; then
+    [[ "$STEP" == "$EXPECT_STEP" ]] || { echo "权重是 step $STEP, 不是预期的 $EXPECT_STEP, 不开始推理: $CKPT" >&2; exit 2; }
+elif (( STEP < MAX_STEPS )); then
     echo "!! 注意: 混合训练还没跑完, 这是中途权重的结果"
 fi
 
