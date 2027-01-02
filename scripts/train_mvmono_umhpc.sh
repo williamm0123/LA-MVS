@@ -77,6 +77,7 @@
 #
 # 单卡: 普通 python 进程 (不经 torchrun, 超时退出码 124 才能原样传回); batch 2, lr 3e-4 (与 LAPE-GRU 同口径)。
 #   每 epoch 13,548 步, 10 epoch 135,480 步, 远超 3 天时限, 靠自动续投接力。速度/显存以日志 eta / mem 为准。
+# 双卡: NPROC=2, torchrun 一卡一进程, 每卡 batch 2 (全局 4), lr 按 sqrt 缩放; 资源由投递命令给 (scripts/train_lape_s2_2gpu_umhpc.sh)。
 #
 # 超时自动续投: slurm 在超时前 15 分钟发 USR1, 跑完当前 step 后保存 latest.pth 并退出;
 #   脚本识别 stop-file 后以 FRESH=0 重投本脚本 (BRANCH / RUN_NAME / 作业名保持不变)。
@@ -124,7 +125,7 @@ JOB_NAME=${SLURM_JOB_NAME:-$(echo "$RUN_PREFIX" | tr '[:upper:]' '[:lower:]')_$B
 EPOCHS=${EPOCHS:-10}
 STEPS=${STEPS:-0}                        # >0 则按步数跑 (覆盖 EPOCHS); 0 = 按 EPOCHS
 WARP_CHANNELS=${WARP_CHANNELS:-128,128,128,128}
-NPROC=1                                 # 单卡
+NPROC=${NPROC:-1}                        # 显卡数 = 训练进程数; >1 走 torchrun (申请的 --gres 要对应)
 PER_GPU_BATCH=${PER_GPU_BATCH:-2}
 GLOBAL_BATCH=$((NPROC * PER_GPU_BATCH))
 VAL_BATCH_SIZE=${VAL_BATCH_SIZE:-4}
@@ -137,6 +138,7 @@ WARMUP_STEPS=${WARMUP_STEPS:-1000}
 VAL_INTERVAL=${VAL_INTERVAL:-2000}       # 另外每个 epoch 末都验证一次
 CKPT_INTERVAL=${CKPT_INTERVAL:-1000}
 LOG_INTERVAL=${LOG_INTERVAL:-20}
+KEEP_EPOCH_CKPTS=${KEEP_EPOCH_CKPTS:-0}  # 1 = 每个 epoch 末另存 epoch_XX.pth (只含权重)
 SEED=${SEED:-20260526}
 DETERMINISTIC=${DETERMINISTIC:-1}
 DA3_RES=${DA3_RES:-518}
@@ -218,7 +220,7 @@ python - "$PER_GPU_BATCH" "$NPROC" <<'PY' || exit 1
 import sys, torch
 from base.config import ProjectPaths
 if not torch.cuda.is_available() or torch.cuda.device_count() < int(sys.argv[2]):
-    sys.exit("没有可见 GPU —— 这个作业需要 --gres=gpu:1")
+    sys.exit(f"可见 GPU {torch.cuda.device_count()} 张 —— 这个作业需要 --gres=gpu:{sys.argv[2]}")
 for i in range(int(sys.argv[2])):
     prop = torch.cuda.get_device_properties(i)
     gib = prop.total_memory / 2**30
@@ -261,6 +263,7 @@ else
     args+=(--epochs "$EPOCHS")
 fi
 [[ "$DETERMINISTIC" == "1" ]] && args+=(--deterministic)
+[[ "$KEEP_EPOCH_CKPTS" == "1" ]] && args+=(--keep-epoch-ckpts)
 
 # 每个分支 / 作业自己的 stop-file: 两个分支同时跑时互不触发
 STOP_FILE=$(mktemp "$PROJECT_DIR/logs/${JOB_NAME}_stop_${SLURM_JOB_ID:-manual}.XXXXXX")
@@ -268,7 +271,13 @@ rm -f "$STOP_FILE"
 # 分开打印: USR1 = 到时限前 15 分钟; TERM = 被 scancel / 管理员 / 集群策略终止 (原因看 sacct 的 State)
 trap 'echo "=== $(date "+%F %T") 收到 USR1 (接近时限), 请求存档 ==="; touch "$STOP_FILE"' USR1
 trap 'echo "=== $(date "+%F %T") 收到 TERM (作业被外部终止), 请求存档 ==="; touch "$STOP_FILE"' TERM
-python train_moa.py --device cuda:0 "${args[@]}" --stop-file "$STOP_FILE" &
+if (( NPROC > 1 )); then
+    # 不向 torchrun 发 USR1 (会直接终止 launcher): 所有 rank 看到 stop-file 后同步存档, 正常退出
+    LAUNCH=(python -m torch.distributed.run --standalone --nnodes=1 --nproc-per-node="$NPROC" --max-restarts=0 train_moa.py)
+else
+    LAUNCH=(python train_moa.py --device cuda:0)
+fi
+"${LAUNCH[@]}" "${args[@]}" --stop-file "$STOP_FILE" &
 PID=$!
 set +e
 wait "$PID"
@@ -294,8 +303,10 @@ if [[ $RC -eq 124 ]]; then
     # 带逗号的值不能写进 --export: slurm 按逗号切分, WARP_CHANNELS=128,128,128,128 到了续投作业里只剩 128,
     # train_moa 会直接退出 (12-18 的 lape_s2 停在 71.7 h 没有接上, 与此吻合)。改为 export 到环境, 由 --export=ALL 原样带过去。
     export WARP_CHANNELS MV_GRU_ITERS
-    sbatch --job-name="$JOB_NAME" \
-        --export=ALL,FRESH=0,CHAIN=$NEXT,BRANCH=$BRANCH,RUN_NAME=$RUN_NAME,PER_GPU_BATCH=$PER_GPU_BATCH,LR=$LR,EPOCHS=$EPOCHS,STEPS=$STEPS,DA3_RES=$DA3_RES,NUM_VIEWS=$NUM_VIEWS,MV_NUM_SRC=$MV_NUM_SRC,MV_AGG=$MV_AGG,DW=$DW,DW_LOGIT=$DW_LOGIT,REFINE=$REFINE,SEED=$SEED,RESUME_REWARM=$RESUME_REWARM \
+    RES=()                               # 多卡时文件头里的单卡资源不够, 续投要重新写明
+    (( NPROC > 1 )) && RES=(--gres=gpu:"$NPROC" --cpus-per-task=$((16 * NPROC)) --mem=$((48 * NPROC))G)
+    sbatch --job-name="$JOB_NAME" ${RES[@]+"${RES[@]}"} \
+        --export=ALL,FRESH=0,CHAIN=$NEXT,NPROC=$NPROC,KEEP_EPOCH_CKPTS=$KEEP_EPOCH_CKPTS,BRANCH=$BRANCH,RUN_NAME=$RUN_NAME,PER_GPU_BATCH=$PER_GPU_BATCH,LR=$LR,EPOCHS=$EPOCHS,STEPS=$STEPS,DA3_RES=$DA3_RES,NUM_VIEWS=$NUM_VIEWS,MV_NUM_SRC=$MV_NUM_SRC,MV_AGG=$MV_AGG,DW=$DW,DW_LOGIT=$DW_LOGIT,REFINE=$REFINE,SEED=$SEED,RESUME_REWARM=$RESUME_REWARM \
         "$PROJECT_DIR/scripts/train_mvmono_umhpc.sh"
     exit 0
 fi
