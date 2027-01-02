@@ -20,6 +20,7 @@
 #   sbatch scripts/train_lape_s2_mix_umhpc.sh                       # 默认从 MVMDS_LAPE_S2_DTU_E10/model/latest.pth 起
 #   INIT_CKPT=log/experiments/XXX/model/best.pth RUN_NAME=XXX_MIX sbatch scripts/train_lape_s2_mix_umhpc.sh
 #   EPOCHS=3 RUN_NAME=MVMDS_LAPE_S2_MIX_E3 sbatch scripts/train_lape_s2_mix_umhpc.sh   # 先看效果
+#   bash scripts/train_lape_s2_mix2_umhpc.sh                        # mix2: DTU 训完后的 latest.pth 起, 单独的 run 目录
 #   MIX_DTU=off RUN_NAME=MVMDS_LAPE_S2_BLD sbatch scripts/train_lape_s2_mix_umhpc.sh   # 只用 BlendedMVS
 #
 # 入口 train_blended.py (与 train_moa 同一训练循环):
@@ -68,6 +69,7 @@ LOG_INTERVAL=${LOG_INTERVAL:-20}
 SEED=${SEED:-20260526}
 DETERMINISTIC=${DETERMINISTIC:-1}
 FRESH=${FRESH:-1}
+REQUIRE_INIT_DONE=${REQUIRE_INIT_DONE:-0}   # 1 = 新训练的 INIT_CKPT 没训完就退出 (mix2 用)
 CHAIN=${CHAIN:-0}
 MAX_CHAIN=${MAX_CHAIN:-4}
 JOB_NAME=${SLURM_JOB_NAME:-mvmds_lape_s2_mix}
@@ -115,7 +117,8 @@ echo " data=$BLENDED_ROOT  mix_dtu=$MIX_DTU  mvsformer_sampling=$MVSFORMER_SAMPL
 echo " batch=$PER_GPU_BATCH (1 GPU) views=$NUM_VIEWS lr=$LR warmup=$WARMUP_STEPS seed=$SEED"
 echo "=================================================================="
 nvidia-smi -L || true
-python - "$INIT_CKPT" <<'PY' || exit 1
+[[ "$FRESH" == "1" ]] || REQUIRE_INIT_DONE=0      # 续训读的是本 run 自己的 latest.pth
+python - "$INIT_CKPT" "$REQUIRE_INIT_DONE" <<'PY' || exit 1
 import sys, torch
 from base.config import ProjectPaths
 if not torch.cuda.is_available():
@@ -134,6 +137,8 @@ if br != "lape_s2":
     sys.exit(f"INIT_CKPT 的 mvmono.branch = {br!r}, 不是 lape_s2")
 step, ms = int(ck.get("step", 0)), int(ck.get("max_steps", 0))
 print(f"=== init: step {step}/{ms}  {ck.get('best_metric_name')}={ck.get('best_metric')} ===")
+if sys.argv[2] == "1" and (not ms or step < ms):
+    sys.exit(f"INIT_CKPT 没训完 (step {step} < {ms}), 不开始训练; 确认要用它: REQUIRE_INIT_DONE=0")
 if ms and step < ms:
     print(f"!! 警告: INIT_CKPT 还没训完 DTU 的 10 epoch (step {step} < {ms}); 续训未完成时请确认这是有意的")
 PY
